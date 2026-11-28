@@ -191,16 +191,19 @@ class Talk:
         """Pi's own catalog (`pi --list-models`), read at most every ten minutes; "default" is Pi's chosen model."""
         when, names = self._pi_catalog
         binary = shutil.which("pi")
-        if binary is None:
+        if binary is None or sys.platform != "darwin":
             return ("default",)
         if time.monotonic() - when < 600 and names:
             return names
-        try:
-            listing = subprocess.run([binary, "--offline", "--list-models"], capture_output=True, text=True,
-                                     encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL,
-                                     cwd=tempfile.gettempdir()).stdout
-        except (OSError, subprocess.SubprocessError):
-            listing = ""
+        # Pi's extensions may run while it lists models, so the listing gets the same sandbox and environment as a turn.
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cli-", dir=self.root) as work:
+            argv, env = self._sandboxed([binary, "--offline", "--list-models"], work)
+            try:
+                listing = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                         timeout=30, stdin=subprocess.DEVNULL, cwd=work, env=env).stdout
+            except (OSError, subprocess.SubprocessError):
+                listing = ""
         found = ["default"]
         for line in listing.splitlines()[1:]:
             cells = line.split()
@@ -367,6 +370,9 @@ class Talk:
 
     def _start(self, ledger, cid, provider, model):
         """Run one turn on a worker thread. The caller holds self.lock."""
+        with ledger._tx():  # markers a crashed server left behind: this turn's transcript already holds those messages
+            for row in self._waiting(ledger, cid, ("queued", "steering")):
+                self._set_delivery(ledger, row, "")
         messages = self._messages(ledger, cid)
         system = self._row(ledger, cid)["system"]
         binary = shutil.which(provider) if provider in CLI_MODELS else None
@@ -391,6 +397,14 @@ class Talk:
             data.pop("delivery", None)
         ledger.db.execute("UPDATE messages SET data=? WHERE id=?", (json.dumps(data), row))
 
+    @staticmethod
+    def _to_end(ledger, row):
+        """Renumber a message to come after every other, so transcripts keep the order things happened in."""
+        top = ledger.db.execute("SELECT max(id) FROM messages").fetchone()[0]
+        if top != row:
+            ledger.db.execute("UPDATE messages SET id=? WHERE id=?", (top + 1, row))
+        return top + 1 if top != row else row
+
     def _waiting(self, ledger, cid, kinds):
         return [message["id"] for message in self._messages(ledger, cid) if message.get("delivery") in kinds]
 
@@ -404,11 +418,7 @@ class Talk:
                         self._set_delivery(ledger, row, "")
                     return
                 for row in waiting:
-                    top = ledger.db.execute("SELECT max(id) FROM messages").fetchone()[0]
-                    if top != row:
-                        ledger.db.execute("UPDATE messages SET id=? WHERE id=?", (top + 1, row))
-                        row = top + 1
-                    self._set_delivery(ledger, row, "sent")
+                    self._set_delivery(ledger, self._to_end(ledger, row), "sent")
             if waiting:
                 conversation = self._row(ledger, cid)
                 with contextlib.suppress(TalkError):
@@ -572,16 +582,20 @@ class Talk:
                         if kind == "message_start" and message.get("role") == "user":
                             echoes += 1
                             if echoes > 1 and sent:  # the first echo is the prompt; later ones are steers landing
+                                # Pi takes a steer once its current reply ends, so the steer belongs below that reply.
                                 with self.lock, self.ledger() as ledger, ledger._tx():
-                                    self._set_delivery(ledger, sent.pop(0), "steered")
+                                    self._set_delivery(ledger, self._to_end(ledger, sent.pop(0)), "steered")
                         elif kind == "message_end" and message.get("role") == "assistant":
                             text = "".join(part.get("text", "") for part in message.get("content") or []
                                            if isinstance(part, dict) and part.get("type") == "text").strip()
                             if text:
                                 append("assistant", text)
                                 replies += 1
-                            elif message.get("stopReason") in ("error", "aborted"):
-                                failure = str(message.get("errorMessage") or "pi reported an error")[:500]
+                            if message.get("stopReason") in ("error", "aborted"):  # partial text is not an answer
+                                raise TalkError("pi: " + str(message.get("errorMessage") or "the model failed")[:500])
+                        elif kind == "response" and event.get("command") == "prompt" and (
+                                event.get("success") is False or (event.get("data") or {}).get("disposition") != "started"):
+                            raise TalkError("pi: " + str(event.get("error") or "Pi did not start the turn")[:500])
                         elif kind == "response" and event.get("success") is False:
                             failure = str(event.get("error") or "pi refused a command")[:500]
                         elif kind == "agent_settled":

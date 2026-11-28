@@ -158,6 +158,7 @@ print(reply)
         executable = self.bin / "pi"
         executable.write_text(f"#!{sys.executable}\n" + """
 import json
+import os
 import select
 import sys
 if "--list-models" in sys.argv:
@@ -169,12 +170,34 @@ def send(**event):
     sys.stdout.write(json.dumps(event) + "\\n"); sys.stdout.flush()
 def say(text):
     send(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
-command = json.loads(sys.stdin.readline())
+pending = b""
+def receive(wait=None):  # unbuffered, so a steer that arrived with the prompt is not hidden in a buffer
+    global pending
+    while b"\\n" not in pending:
+        if not select.select([0], [], [], wait)[0]:
+            return None
+        chunk = os.read(0, 65536)
+        if not chunk:
+            return None
+        pending += chunk
+    line, _, pending = pending.partition(b"\\n")
+    return json.loads(line)
+command = receive()
+if "reject" in command["message"]:  # Pi stays up after refusing a prompt; nothing else follows
+    send(type="response", command="prompt", success=False, error="No API key for openai-codex")
+    sys.stdin.read()
+    sys.exit()
+send(type="response", command="prompt", success=True, data={"disposition": "started"})
 send(type="message_start", message={"role": "user", "content": []})
+# Pi takes a steer only once the reply in flight ends, so a steer sent early still lands after it.
+steer = receive(4 if "wait for steer" in command["message"] else 0)
+if "break midway" in command["message"]:
+    send(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": "partial"}],
+                                      "stopReason": "error", "errorMessage": "overloaded"})
+    sys.stdin.read()
+    sys.exit()
 say(json.dumps({"argv": sys.argv[1:], "prompt": command["message"], "images": len(command.get("images", []))}))
-ready, _, _ = select.select([sys.stdin], [], [], 4 if "wait for steer" in command["message"] else 0)
-if ready:
-    steer = json.loads(sys.stdin.readline())
+if steer:
     send(type="message_start", message={"role": "user", "content": []})
     say("heard: " + steer["message"])
 send(type="agent_settled", aborted=False)
@@ -191,10 +214,7 @@ sys.stdin.read()
         cid = self.chat.create({})
         self.chat.send(cid, {"provider": "pi", "model": "openai-codex/gpt-6.2-sol", "text": "wait for steer",
                              "system": "Answer in French.", "images": [attachment()]})
-        deadline = time.monotonic() + 6
-        while len(self.chat.get(cid)["messages"]) < 2 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "change course"})
+        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "change course"})  # before any reply
         result = finish(lambda: self.chat.get(cid))
         self.assertNotIn("error", result)
         self.assertEqual(result["system"], "Answer in French.")
@@ -208,6 +228,28 @@ sys.stdin.read()
         self.assertEqual((steer["text"], steer["delivery"]), ("change course", "steered"))
         self.assertEqual(heard["text"], "heard: change course")
         self.assertEqual(result["provider"], "pi")  # a steer joins the running turn; it does not switch models
+
+    def test_pi_failures_end_the_turn_with_pi_s_error(self):
+        self.fake_pi()
+        for text, said in [("reject this", "No API key for openai-codex"), ("break midway", "overloaded")]:
+            with self.subTest(text=text):
+                cid = self.chat.create({})
+                self.chat.send(cid, {"provider": "pi", "model": "default", "text": text})
+                result = finish(lambda: self.chat.get(cid))  # within seconds, not the 15-minute turn limit
+                self.assertEqual(result["error"], "pi: " + said)
+
+    def test_markers_left_by_a_crash_do_not_run_twice(self):
+        self.fake("claude")
+        cid = self.chat.create({})
+        with self.chat.ledger() as ledger, ledger._tx():
+            talk.Talk._append(ledger, cid, "user", "left queued", delivery="queued")
+        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "now"})
+        result = finish(lambda: self.chat.get(cid))
+        time.sleep(0.3)  # a wrongly started follow-up turn would be busy again by now
+        result = self.chat.get(cid)
+        self.assertFalse(result["busy"])
+        self.assertEqual([m["role"] for m in result["messages"]], ["user", "user", "assistant"])
+        self.assertNotIn("delivery", result["messages"][0])
 
     def test_a_message_sent_mid_turn_waits_and_runs_below_the_reply(self):
         self.fake("claude")
@@ -251,6 +293,7 @@ sys.stdin.read()
             db.execute("CREATE TABLE conversations(id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL "
                        "DEFAULT '', model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated REAL NOT NULL)")
         Ledger(path).close()
+        Ledger(path).close()  # a second open finds the column and leaves it alone
         with sqlite3.connect(path) as db:
             self.assertIn("system", [row[1] for row in db.execute("PRAGMA table_info(conversations)")])
 

@@ -1222,6 +1222,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             view.update({"can_add": True, "compose": draft or {}, "meta": meta, "settled": settled,
                          "background": cfg.get("appearance", {}).get("background"),
                          "tint": cfg.get("appearance", {}).get("tint"),
+                         "theme": cfg.get("appearance", {}).get("theme"),
                          "hidden_models": cfg.get("composer", {}).get("hidden_models", []),
                          "swarm": _swarm_view(cfg),
                          "cloud_ready": ready, "checks": loop.state() if loop else None, "seats": _seats(cfg),
@@ -1277,6 +1278,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if target.path == "/app.js":
                 # Same-origin code with no data in it; the page that loads it is the part behind the token.
                 self.reply(200, dashboard.SCRIPT, content_type="text/javascript; charset=utf-8")
+                return
+            if target.path == "/bg.js":  # the styled theme's field, as data-free as /app.js
+                self.reply(200, dashboard.BG_SCRIPT, content_type="text/javascript; charset=utf-8")
                 return
             if target.path in _FONTS:
                 # The two faces the page names, from a fixed list; like the script, they carry no data.
@@ -1489,7 +1493,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 return
             if path == "/appearance":
                 chosen = {}
-                for key, allowed in (("background", dashboard.PRESETS), ("tint", dashboard.TINTS)):
+                for key, allowed in (("background", dashboard.PRESETS), ("tint", dashboard.TINTS),
+                                     ("theme", dashboard.THEMES)):
                     if key in fields:
                         chosen[key] = _value(fields, key)
                         if chosen[key] not in allowed:
@@ -1506,6 +1511,10 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         self.reply(500)
                         return
                     cfg.setdefault("appearance", {}).update(chosen)
+                if "theme" in chosen:  # a new theme is a new stylesheet: send the page back so it loads whole
+                    back = _next(fields)
+                    self.reply(303, location=back + "?" + query if back != "/" else page_path)
+                    return
                 self.reply(204)
                 return
             if path in ("/settings/swarm-presets", "/settings/swarm-active"):

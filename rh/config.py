@@ -20,6 +20,8 @@ DEFAULTS = {
     # rh mcp --tunnel: OpenAI Secure MCP Tunnel id (Platform > Tunnels) and the tunnel-client binary to run
     "mcp": {"tunnel_id": "", "tunnel_client": "tunnel-client"},
     "repo": {"path": str(REPO)},
+    # the app's look: "plain" (system fonts, native controls) until "styled" brings back rh.css and its field
+    "appearance": {"theme": "plain"},
 }
 
 

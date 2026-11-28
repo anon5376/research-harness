@@ -1954,7 +1954,8 @@ class DashboardTest(unittest.TestCase):
     def test_text_contrast_in_both_schemes(self):
         # A text colour under 4.5:1 on a surface it is drawn on, in the dark scheme or the light one, or a light scheme
         # that leaves a token dark, must fail.
-        style = re.search(r"<style>(.*)</style>", dashboard.render(full_view(), NOW), re.S).group(1)
+        style = re.search(r"<style>(.*)</style>", dashboard.render({**full_view(), "theme": "styled"}, NOW),
+                          re.S).group(1)
         dark = dict(re.findall(r"--([a-z-]+):\s*(#[0-9a-f]{6});", style.split("}", 1)[0]))
         light_block = re.search(r"@media \(prefers-color-scheme: light\) \{\s*:root:not\(\[data-live-app\]\) \{(.*?)\}",
                                 style, re.S)
@@ -2845,7 +2846,9 @@ class DashboardTest(unittest.TestCase):
         swarm["meta"] = {**swarm.get("meta", {}),
                          "fix.w1": {**base, "updated": NOW - 230, "model": "swe-2-max", "goal": "fix", "said": "Renamed"},
                          "fix.best": {**base, "updated": NOW - 5, "model": "swe-2-max", "goal": "fix", "after": ["fix.w1"]}}
-        pages = (dashboard.render(live_view(), NOW, token=TOKEN) + dashboard.render(view, NOW, token=TOKEN)
+        # the styled theme, so the field and the background thumbnails the script draws are on the page
+        pages = (dashboard.render({**live_view(), "theme": "styled"}, NOW, token=TOKEN)
+                 + dashboard.render(view, NOW, token=TOKEN)
                  + dashboard.render({**live_view(), "new": True, "swarm": {"models": ["swe-2-max"], "judge": "swe-2-max",
                                     "choices": ["swe-2-max"]}}, NOW, token=TOKEN)  # and the composer's swarm popover
                  + inbox(live_view())
@@ -3621,7 +3624,7 @@ console.log(JSON.stringify([
     def test_accent_colours_stay_clear_of_needs_you_and_failed(self):
         # Amber means needs you and red means failed, so no accent may sit between them; a page saved with the
         # retired orange accent opens in the default blue.
-        page = dashboard.render({**live_view(), "tint": "ember"}, NOW, token=TOKEN)
+        page = dashboard.render({**live_view(), "tint": "ember", "theme": "styled"}, NOW, token=TOKEN)
         self.assertIn('data-tint="cobalt"', page)
         self.assertEqual(re.findall(r'<span class="tint-dot" data-tint="(\w+)">', page),
                          ["cobalt", "ice", "paper", "mono"])
@@ -3634,6 +3637,37 @@ console.log(JSON.stringify([
         for gone in ("violet", "teal", "#6d3df2", "#0f9f8f"):
             self.assertNotIn(gone, bg)
         self.assertIn('data-tint="cobalt"', dashboard.render({**live_view(), "tint": "violet"}, NOW, token=TOKEN))
+
+    def test_the_plain_theme_is_the_default_and_styled_brings_back_the_field(self):
+        # Plain wearing rh.css, the field, bg.js or the web fonts, styled losing any of them, an unknown theme that is
+        # not plain, or a plain.css that grows images, gradients, blur or motion, must fail.
+        plain = dashboard.render(live_view(), NOW, token=TOKEN)
+        self.assertIn(f"<style>{dashboard.PLAIN}</style>", plain)
+        self.assertNotIn(dashboard.STYLE[:200], plain)
+        for gone in ('class="bg-field"', 'class="lg-defs"', '/bg.js', '/fonts/', 'data-appearance', 'background-preview'):
+            self.assertNotIn(gone, plain)
+        self.assertIn('<script src="/app.js" defer></script>', plain)
+        self.assertIn('<option value="plain" selected>Plain</option>', plain)
+        # posted by the script (a browser's own form post is refused: no-referrer sends Origin: null), and the page
+        # that comes back carries another build, so apply() reloads it whole in the new theme
+        self.assertIn('<form action="/appearance" method="post" class="theme-form" data-act data-label="Theme">', plain)
+        self.assertIn("build !== document.body.dataset.build) { location.reload()", dashboard.SCRIPT)
+        styled = dashboard.render({**live_view(), "theme": "styled"}, NOW, token=TOKEN)
+        self.assertIn(dashboard.STYLE, styled)
+        self.assertNotIn(dashboard.PLAIN, styled)
+        for kept in ('<canvas class="bg-field" aria-hidden="true"></canvas>', '<filter id="lg-lens"', '/fonts/',
+                     '<script src="/bg.js" defer></script>\n<script src="/app.js" defer></script>', 'data-appearance',
+                     '<option value="styled" selected>Styled</option>'):
+            self.assertIn(kept, styled)
+        self.assertIn(f"<style>{dashboard.PLAIN}</style>", dashboard.render({**live_view(), "theme": "fancy"}, NOW, token=TOKEN))
+        self.assertIn(f"<style>{dashboard.PLAIN}</style>", dashboard.render(full_view(), NOW))  # the snapshot too
+        self.assertIn(f"<style>{dashboard.STYLE}</style>", dashboard.render({**full_view(), "theme": "styled"}, NOW))
+        for word in ("url(", "gradient", "blur", "animation", "@keyframes", "@font-face", "transition", "backdrop"):
+            self.assertNotIn(word, dashboard.PLAIN)
+        self.assertNotEqual(re.search(r'data-build="([^"]+)"', plain).group(1),
+                            re.search(r'data-build="([^"]+)"', styled).group(1))
+        self.assertLessEqual(dashboard.PLAIN.count("\n"), 150)
+        self.assertNotIn("window.RHBackground = ", dashboard.SCRIPT)  # bg.js rides only with the styled page
 
     def test_the_palette_has_a_way_out_without_a_keyboard(self):
         # On a phone there is no esc key: a Cancel button closes the palette, and the script wires it.

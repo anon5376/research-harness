@@ -22,13 +22,16 @@ from rh import hierarchy
 # The look and the client ship beside this module; rh serve sends the fonts from rh/web/fonts (see FONTS).
 _WEB = Path(__file__).with_name("web")
 STYLE = (_WEB / "rh.css").read_text(encoding="utf-8")
-# bg.js draws the halftone field; it rides in front of app.js so /app.js stays the one script. talk.js runs the Chat
-# page and does nothing on any other.
-SCRIPT = "\n".join((_WEB / name).read_text(encoding="utf-8")
-                   for name in ("bg.js", "app.js", "team.js", "live.js", "talk.js"))
+# The default theme: system fonts, native controls and no field. "styled" (Settings) brings back rh.css and bg.js.
+PLAIN = (_WEB / "plain.css").read_text(encoding="utf-8")
+THEMES = ("plain", "styled")
+# talk.js runs the Chat page and does nothing on any other.
+SCRIPT = "\n".join((_WEB / name).read_text(encoding="utf-8") for name in ("app.js", "team.js", "live.js", "talk.js"))
+# bg.js draws the halftone field; only the styled theme loads it, at /bg.js, ahead of /app.js.
+BG_SCRIPT = (_WEB / "bg.js").read_text(encoding="utf-8")
 # A live page compares this with each page it fetches and reloads when they differ, so a restarted server never
 # pours new markup into a page still wearing the old stylesheet and script.
-BUILD = format(zlib.crc32((STYLE + SCRIPT).encode("utf-8")), "08x")
+BUILD = format(zlib.crc32((STYLE + PLAIN + BG_SCRIPT + SCRIPT).encode("utf-8")), "08x")
 FONTS = ("GeistSerif-Square.woff2", "GeistMono-VF.woff2")  # the only files GET /fonts/<name> serves
 BACKGROUNDS = ("halftone.webp", "clouds.webp")
 PRESETS = ("beam", "arc", "clouds", "aurora", "dunes", "orbit", "quiet", "off")
@@ -3283,19 +3286,25 @@ def _team_dialog(ctx):
             f'<div id="team-data" data-json="{_text(blob)}" hidden></div></dialog>')
 
 
-def _settings(ctx, preset, tint="cobalt"):
+def _settings(ctx, preset, tint="cobalt", theme="styled"):
     choices = "".join(f'<label><input type="radio" name="background" value="{name}"'
                       f'{" checked" if name == preset else ""}><canvas class="background-preview" data-preview="{name}" '
                       f'aria-hidden="true"></canvas><span>{name.capitalize()}</span></label>' for name in PRESETS)
     tints = "".join(f'<label class="tint" title="{name.capitalize()}"><input type="radio" name="tint" value="{name}"'
                     f'{" checked" if name == tint else ""} aria-label="{name.capitalize()}">'
                     f'<span class="tint-dot" data-tint="{name}"></span></label>' for name in TINTS)
+    # The script posts the theme like any action; the page it gets back carries another build, so it reloads whole.
+    themes = "".join(f'<option value="{name}"{" selected" if name == theme else ""}>{name.capitalize()}</option>'
+                     for name in THEMES)
+    pick = (f'<form action="/appearance" method="post" class="theme-form" data-act data-label="Theme">{_hidden(ctx, [])}<label>Theme '
+            f'<select name="theme">{themes}</select></label> <button class="btn small">Apply</button></form>')
+    looks = ('<form action="/appearance" method="post" data-appearance>'
+             f'{_hidden(ctx, [])}<fieldset><legend>Background</legend><div class="background-choices">{choices}</div>'
+             f'</fieldset><fieldset><legend>Colour</legend><div class="tint-choices">{tints}</div></fieldset></form>')
     return ('<dialog class="settings" id="settings" aria-labelledby="settings-title"><header>'
             '<h2 id="settings-title" tabindex="-1" autofocus>Settings</h2><form method="dialog"><button class="icon-btn" aria-label="Close settings">'
-            '×</button></form></header><div class="settings-body"><form action="/appearance" method="post" '
-            'data-appearance>'
-            f'{_hidden(ctx, [])}<fieldset><legend>Background</legend><div class="background-choices">{choices}</div>'
-            f'</fieldset><fieldset><legend>Colour</legend><div class="tint-choices">{tints}</div></fieldset></form>'
+            '×</button></form></header><div class="settings-body">'
+            + (looks + pick if theme == "styled" else pick) +
             f'{_swarm_settings(ctx)}<footer><button type="button" data-keys class="btn quiet small" hidden>'
             'Keyboard shortcuts <kbd>?</kbd></button></footer></div></dialog>' + _team_dialog(ctx))
 
@@ -3520,24 +3529,30 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     if preset not in PRESETS:
         preset = "beam"
     tint = view.get("tint") if view.get("tint") in TINTS else "cobalt"
+    theme = view.get("theme") if view.get("theme") in THEMES else "plain"
+    styled = theme == "styled"
     if live:
         head = ('<noscript><meta http-equiv="refresh" content="30"></noscript>\n'
                 '<script src="/app.js" defer></script>\n')
         keys = "".join(f"<dt><kbd>{k}</kbd></dt><dd>{v}</dd>" for k, v in _KEYS)
-        extra = (_settings(ctx, preset, tint) + '<div class="toasts" aria-live="polite"></div>'
+        extra = (_settings(ctx, preset, tint, theme) + '<div class="toasts" aria-live="polite"></div>'
                  '<dialog id="keys" aria-label="Keyboard shortcuts">'
                  f'<p class="title" tabindex="-1" autofocus>Keyboard</p><dl>{keys}</dl>'
                  f'<div class="foot"><a href="{_url(ctx, "/actions")}">Every action as a plain form</a>'
                  '<form method="dialog"><button class="btn">Close</button></form></div></dialog>\n'
                  + _palette(jobs, ctx, set(re.findall(r'data-k="([a-z])"', pane + side))) + "\n")
         style = _FACES + STYLE + '\n:root{--halftone-image:url(/halftone.webp);--clouds-image:url(/clouds.webp);--lens:url(#lg-lens)}'
+        if styled:
+            head = head.replace('<script src="/app.js"', '<script src="/bg.js" defer></script>\n<script src="/app.js"')
+        else:
+            style = PLAIN
     else:
-        head, extra, style = "", "", STYLE
+        head, extra, style = "", "", STYLE if styled else PLAIN
     live_marker = ' data-live-app' if live else ''
-    build = f' data-build="{BUILD}"' if live else ''
+    build = f' data-build="{BUILD}{"" if styled else "-plain"}"' if live else ''
     hidden_models = f' data-hidden-models="{_text(json.dumps(view.get("hidden_models", [])))}"' if live else ''
     field = ('<canvas class="bg-field" aria-hidden="true"></canvas>'
-             '<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="lg-lens" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#fff" result="box"/><feGaussianBlur in="box" stdDeviation="18" result="soft"/><feColorMatrix in="soft" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1" result="field"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 0 0  -1 0 1  0 0 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gx"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 -1 0  0 0 0  0 1 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gy"/><feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0.5  0 0 0 0 1" result="rx"/><feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="ry"/><feComposite in="rx" in2="ry" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter></svg>') if live else ''
+             '<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="lg-lens" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#fff" result="box"/><feGaussianBlur in="box" stdDeviation="18" result="soft"/><feColorMatrix in="soft" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1" result="field"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 0 0  -1 0 1  0 0 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gx"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 -1 0  0 0 0  0 1 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gy"/><feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0.5  0 0 0 0 1" result="rx"/><feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="ry"/><feComposite in="rx" in2="ry" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter></svg>') if live and styled else ''
     sidebar_toggle = field + (f'<button class="icon-btn sidebar-toggle" type="button" aria-label="Toggle sidebar" '
                       f'aria-expanded="false" aria-controls="sidebar">{_ic("sidebar")}</button>'
                       '<div class="side-scrim" aria-hidden="true"></div>') if live else ''

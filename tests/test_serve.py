@@ -244,7 +244,8 @@ class ServeTest(unittest.TestCase):
 
     def test_fonts_come_from_the_repo_and_nothing_else_is_served_beside_them(self):
         # A face the page names that the server does not serve, a served face that is not the shipped file, a path
-        # off the fixed list answered, or a font that skips the Host check, must fail.
+        # off the fixed list answered, or a font that skips the Host check, must fail. Only the styled theme names them.
+        self.assertEqual(self.request("/appearance", {"theme": "styled"})[0], 303)
         page = self.request()[2]
         named = re.findall(r"url\((/fonts/[^)]+)\)", page)
         self.assertEqual(sorted(named), sorted(f"/fonts/{name}" for name in dashboard.FONTS))
@@ -279,6 +280,27 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(self.request("/appearance", {"background": preset})[0], 204)
             self.assertIn(f'data-background="{preset}"', self.request("/new")[2])
             self.assertEqual(config.load(self.home)["appearance"]["background"], preset)
+
+    def test_theme_defaults_to_plain_and_a_chosen_theme_persists(self):
+        # A default that is not plain, an unknown theme saved, a theme change that does not reload the page it came
+        # from, or a styled page without its stylesheet, field and script, must fail.
+        page = self.request()[2]
+        self.assertIn(dashboard.PLAIN, page)
+        self.assertNotIn('class="bg-field"', page)
+        self.assertEqual(self.request("/appearance", {"theme": "styled"}, token=False)[0], 403)
+        self.assertEqual(self.request("/appearance", {"theme": "fancy"})[0], 400)
+        self.assertNotIn("theme", (Path(self.home) / "config.toml").read_text())
+        code, headers, _ = self.request("/appearance", {"theme": "styled", "next": "/new"})
+        self.assertEqual((code, headers["Location"]), (303, f"/new?t={self.token}"))
+        self.assertEqual(config.load(self.home)["appearance"]["theme"], "styled")
+        page = self.request("/new")[2]
+        for kept in (dashboard.STYLE, 'class="bg-field"', '<script src="/bg.js" defer>'):
+            self.assertIn(kept, page)
+        code, headers, body = self.raw("/bg.js")
+        self.assertEqual((code, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
+        self.assertEqual(body.decode(), dashboard.BG_SCRIPT)
+        self.assertEqual(self.request("/appearance", {"theme": "plain"})[0], 303)
+        self.assertIn(dashboard.PLAIN, self.request()[2])
 
     def test_swarm_settings_offer_claude_and_devin_models_and_persist_a_valid_choice(self):
         page = self.request("/new")[2]

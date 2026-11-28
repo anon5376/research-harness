@@ -1,0 +1,109 @@
+/* research-harness, plain theme: the default look. System fonts, native controls, one sidebar beside one pane.
+   Only what keeps the app usable lives here; the styled look is rh.css (Settings > Theme > Styled). */
+:root { color-scheme: light dark; --rule: #8884; --muted: #5f5f5f; --amber: #a15c00; --red: #b3261e; --accent: #2457c5; }
+@media (prefers-color-scheme: dark) { :root { --muted: #a8a8a8; --amber: #e0a030; --red: #f07068; --accent: #7ea6ff; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: Canvas; color: CanvasText; }
+code, pre, kbd, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 60vh; }
+a { color: LinkText; }
+h1, h2, h3 { line-height: 1.25; margin: .6em 0 .3em; }
+h1 { font-size: 1.4em; } h2 { font-size: 1.2em; } h3 { font-size: 1.05em; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+input, select, textarea, button { font: inherit; max-width: 100%; }
+textarea { width: 100%; min-height: 5em; }
+fieldset { border: 1px solid var(--rule); margin: 0 0 12px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.dim, .soft, .muted, .t-muted, .t-faint { color: var(--muted); }
+.t-accent { color: var(--accent); } .t-amber { color: var(--amber); } .t-red { color: var(--red); }
+.sep { margin-inline: 6px; opacity: .5; }
+
+/* Icons are inline SVGs with a viewBox and no size: without these they draw at 300 by 150. */
+.ic { width: 16px; height: 16px; flex: none; vertical-align: -3px; fill: none; stroke: currentColor; stroke-width: 1.5;
+  stroke-linecap: round; stroke-linejoin: round; }
+.ic.sm { width: 14px; height: 14px; }
+.st { display: inline-block; vertical-align: -2px; }
+.mark rect { fill: currentColor; }
+
+/* The frame: sidebar and pane side by side, stacked on a narrow screen. */
+.app { display: grid; grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); min-height: 100vh; }
+.side { padding: 12px; border-right: 1px solid var(--rule); overflow: auto; max-height: 100vh; position: sticky; top: 0; }
+.pane { padding: 12px 20px 40px; min-width: 0; }
+.pane:focus { outline: none; }
+@media (max-width: 760px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .side { position: static; max-height: none; border-right: 0; border-bottom: 1px solid var(--rule); }
+}
+.sidebar-toggle, .side-scrim, .side-grip, .side-collapse, .tank-c, .bg-field, .lg-defs { display: none; }
+/* Seats are drawn as creatures in the styled water; plain lists them as the text a screen reader hears. */
+.seats .sr { position: static; width: auto; height: auto; overflow: visible; clip: auto; white-space: normal; }
+.seats ul.sr { padding-left: 1.2em; margin: 0 0 12px; }
+.side ul, .side ol { list-style: none; padding: 0; margin: 0; }
+.side a.item, .side a.ib, .side nav a { display: block; padding: 3px 0; }
+.side .name { display: block; } .side .sub { display: block; color: var(--muted); font-size: 13px; }
+.row, .group { margin: 2px 0; }
+[aria-current="page"] { font-weight: 600; }
+
+/* Lists the sidebar filter and the Coding / Research tabs narrow by data attributes the script sets. */
+.jobs[data-show="mac"] .row:not([data-where="mac"]), .jobs[data-show="cloud"] .row:not([data-where="cloud"]),
+.jobs[data-show="chat"] .row:not([data-where="chat"]),
+html[data-mode="coding"] .jobs .row[data-where="chat"],
+html[data-mode="research"] .jobs .row:is([data-where="mac"], [data-where="cloud"]),
+html[data-mode="coding"] select[name="kind"] option[value="gpt-chat"],
+html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]),
+html[data-mode="coding"] [data-job-filter] option[value="chat"],
+html[data-mode="research"] [data-job-filter] { display: none; }
+.ibx[data-show] .ib-li:not(.settled) { display: none; }
+.ibx[data-show="question"] .ib-li[data-kind="question"], .ibx[data-show="launch"] .ib-li[data-kind="launch"],
+.ibx[data-show="patch"] .ib-li[data-kind="patch"], .ibx[data-show="failed"] .ib-li[data-kind="failed"],
+.ibx[data-show="other"] .ib-li[data-kind="other"] { display: block; }
+.mode-tabs [aria-selected="true"] { font-weight: 600; text-decoration: underline; }
+
+/* The composer shows the fields its job kind takes. */
+.composer:not(:has(option[value="local-shell"]:checked)) .cmd,
+.composer:has(option[value="local-shell"]:checked) :is(.remote-options, .model-picker, .answer-option, .prov),
+.composer:has(option[value="gpt-chat"]:checked) .accept-option { display: none; }
+.model-picker .prov { display: none; }
+form.compose:has([data-swarm-note]:not([hidden])) :is(.mp-trigger, .ef-trigger) { display: none; }
+.c-row, .compose-tools, .model-picker, .effort-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.c-row { margin: 6px 0; }
+/* The model and effort buttons open panels the script places by left and top; the selects under them are the values. */
+.c-row .model-picker select.model-pick, .effort-picker select.effort-pick { display: none; }
+.mp-pop, .ef-pop, .file-pick { position: fixed; z-index: 90; width: min(360px, calc(100vw - 16px)); max-height: 60vh;
+  overflow: auto; padding: 8px; background: Canvas; color: CanvasText; border: 1px solid var(--rule); }
+.mp-pop { display: flex; gap: 8px; }
+.mp-rail { display: flex; flex-direction: column; gap: 4px; }
+.mp-main { flex: 1; min-width: 0; }
+.mp-main > [hidden], .mp-actions > [hidden], .mp-config [hidden] { display: none; }
+.mp-list > *, .ef-pop button, .file-list li { display: block; width: 100%; text-align: left; }
+.file-list { list-style: none; padding: 0; margin: 4px 0 0; }
+.picker-leaving { visibility: hidden; }
+.slash { border: 1px solid var(--rule); padding: 4px; }
+.slash-o { display: block; width: 100%; text-align: left; }
+
+/* Folds and their labels. */
+.out:has(> details.out-more[open]) > pre.log { display: none; }
+details.out-more:not([open]) .om-hide, details.out-more[open] .om-show { display: none; }
+details > summary { cursor: pointer; }
+.swarm-pop[data-team="preset"] > .swarm-quick { display: none; }
+.sw-again > .ic { display: none; }
+
+/* Dialogs: native placement, capped to the window. */
+dialog { max-width: min(720px, calc(100vw - 24px)); max-height: calc(100vh - 48px); overflow: auto; }
+dialog.team { max-width: min(1180px, calc(100vw - 24px)); }
+dialog.pal { width: min(640px, calc(100vw - 24px)); }
+.p-x { display: none; }
+@media (pointer: coarse) { .p-x { display: inline-block; } }
+.settings header, dialog.team > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.theme-form { margin: 0 0 12px; }
+
+/* Toasts and tables. */
+.toasts { position: fixed; right: 12px; bottom: 12px; z-index: 50; display: flex; flex-direction: column; gap: 6px;
+  width: min(340px, calc(100vw - 24px)); }
+.toast { padding: 8px 10px; background: Canvas; border: 1px solid var(--rule); }
+.toast.no { border-color: var(--red); }
+table { border-collapse: collapse; }
+td, th { padding: 2px 8px 2px 0; text-align: left; vertical-align: top; }
+.lt { position: relative; overflow-x: auto; }
+.lt-wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke: var(--rule); }

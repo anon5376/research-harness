@@ -5,7 +5,9 @@
 (() => {
   'use strict';
   const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
-  const MAX_IMAGES = 4, MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+  const MAX_IMAGES = 4, MAX_IMAGE_BYTES = 5 * 1024 * 1024, MAX_SYSTEM_BYTES = 64 * 1024;
+  // A provider with more models than this (Pi lists hundreds) groups them by their sub-provider and offers a filter.
+  const MANY_MODELS = 40;
   const store = {
     get(k) { try { return localStorage.getItem('rh-talk-' + k); } catch (e) { return null; } },
     set(k, v) { try { if (v == null) localStorage.removeItem('rh-talk-' + k); else localStorage.setItem('rh-talk-' + k, v); } catch (e) {} },
@@ -73,18 +75,38 @@
     const pick = q('[data-talk-route]');
     const want = S.conv && S.conv.provider ? routeValue(S.conv.provider, S.conv.model || '') : store.get('route');
     pick.replaceChildren();
+    let many = false;
     for (const p of S.providers) {
       const off = !p.available;
       const note = off ? ' (unavailable)' : p.kind === 'api' && p.has_key === false ? ' (needs a key)' : '';
-      const group = el('optgroup', { label: (p.label || p.id) + note, disabled: off });
-      for (const m of p.models || []) group.append(el('option', { value: routeValue(p.id, m.id), text: m.label || m.id, disabled: off }));
-      if (!(p.models || []).length) group.append(el('option', { value: routeValue(p.id, ''), text: (p.label || p.id) + ' default', disabled: off }));
+      const name = p.label || p.id, models = p.models || [];
+      const option = (m, text) => el('option', { value: routeValue(p.id, m.id), text, disabled: off, title: m.id });
+      if (models.length > MANY_MODELS) {
+        // ids like openai-codex/gpt-6.2-sol or openrouter/anthropic/claude-haiku-5.5: one group per sub-provider
+        many = true;
+        const subs = new Map();
+        for (const m of models) {
+          const id = String(m.id || ''), cut = id.indexOf('/');
+          const sub = cut > 0 ? id.slice(0, cut) : '';
+          if (!subs.has(sub)) subs.set(sub, []);
+          subs.get(sub).push(option(m, m.label && m.label !== id ? m.label : cut > 0 ? id.slice(cut + 1) : id));
+        }
+        for (const [sub, options] of [...subs].sort((a, b) => a[0].localeCompare(b[0]))) {
+          pick.append(el('optgroup', { label: name + (sub ? ' · ' + sub : '') + note, disabled: off }, ...options));
+        }
+        continue;
+      }
+      const group = el('optgroup', { label: name + note, disabled: off });
+      for (const m of models) group.append(option(m, m.label || m.id));
+      if (!models.length) group.append(el('option', { value: routeValue(p.id, ''), text: name + ' default', disabled: off }));
       pick.append(group);
     }
+    q('[data-talk-model-q]').hidden = !many;
     if (!S.providers.length) pick.append(el('option', { value: '', text: S.backend ? 'No providers' : 'Unavailable' }));
     const options = [...pick.options];
     const chosen = options.find(o => o.value === want && !o.disabled) || options.find(o => !o.disabled && o.value);
     if (chosen) chosen.selected = true;
+    filterModels();
     const keyPick = q('[data-talk-key-provider]');
     const keyed = S.providers.filter(p => p.kind === 'api');
     keyPick.replaceChildren(...(keyed.length ? keyed : S.providers).map(p => el('option', { value: p.id, text: p.label || p.id })));
@@ -92,6 +114,20 @@
       + (p.has_key ? 'key saved' : 'no key') })));
     controls();
   }
+  // Hide the models that do not match the filter box; the chosen one always stays, so the select never goes blank.
+  function filterModels() {
+    const pick = q('[data-talk-route]'), words = q('[data-talk-model-q]').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    for (const g of pick.querySelectorAll('optgroup')) {
+      let shown = 0;
+      for (const o of g.children) {
+        const hay = (g.label + ' ' + o.textContent + ' ' + o.title).toLowerCase();
+        o.hidden = !o.selected && !words.every(w => hay.includes(w));
+        if (!o.hidden) shown++;
+      }
+      g.hidden = !shown;
+    }
+  }
+  function providerOf(id) { return S.providers.find(p => p.id === id) || null; }
   function chosenRoute() {
     const v = q('[data-talk-route]').value;
     try { const [provider, model] = JSON.parse(v); return { provider, model }; } catch (e) { return null; }
@@ -104,7 +140,8 @@
       const b = el('button', { type: 'button', text: c.title || 'Untitled', 'aria-current': c.id === S.current ? 'true' : null });
       b.addEventListener('click', () => open(c.id));
       const at = when(c.updated);
-      return el('li', {}, b, at ? ' ' : null, at ? el('small', { text: at }) : null);
+      if (at) b.title = (c.title || 'Untitled') + ' · ' + at;
+      return el('li', {}, b);
     }));
     if (!S.convs.length) list.append(el('li', { text: S.backend ? 'No conversations yet.' : 'None to show.' }));
     q('[data-talk-rename]').disabled = q('[data-talk-delete]').disabled = !S.current || !S.backend;
@@ -118,6 +155,8 @@
     S.current = id;
     S.conv = null;
     S.sig = '';
+    S.systemFor = undefined;
+    S.stick = true;
     store.set('conv', id);
     renderConversations();
     restoreDraft();
@@ -162,8 +201,12 @@
   }
   function message(m) {
     const li = el('li', { 'data-role': m.role });
-    li.append(el('p', {}, el('strong', { text: WHO[m.role] || m.role || 'Message' }),
-      m.ts != null ? ' ' : null, m.ts != null ? el('small', {}, el('time', { text: when(m.ts) })) : null));
+    const delivery = m.delivery === 'steered' || m.delivery === 'queued' ? m.delivery : '';
+    if (delivery) li.dataset.delivery = delivery;
+    li.append(el('p', { class: 'talk-who' }, el('strong', { text: WHO[m.role] || m.role || 'Message' }),
+      m.ts != null ? ' ' : null, m.ts != null ? el('small', {}, el('time', { text: when(m.ts) })) : null,
+      delivery ? ' ' : null, delivery ? el('small', { class: 'talk-tag', text: delivery,
+        title: delivery === 'steered' ? 'Sent into the reply that was running' : 'Runs after the current reply' }) : null));
     if (m.role === 'job' && m.job && m.job.id) {
       const href = withToken('/job/' + encodeURIComponent(m.job.id));
       li.append(el('p', {}, el('a', { href, 'data-nav': true, text: 'Job ' + m.job.id }), m.job.state ? ' · ' + m.job.state : ''));
@@ -202,10 +245,19 @@
       }));
       if (!msgs.length) list.append(el('li', { text: conv ? 'No messages yet. Say something.' : 'Pick a conversation or start one by sending.' }));
       S.sig = sig;
-      if (list.lastElementChild) list.lastElementChild.scrollIntoView({ block: 'nearest' });
+      if (S.stick) list.scrollTop = list.scrollHeight;
+    }
+    // The saved system prompt fills its box once per opened conversation, so a live refresh never eats an edit.
+    const sysFor = conv ? S.current : null;
+    if (S.systemFor !== sysFor) {
+      S.systemFor = sysFor;
+      const box = q('#talk-system');
+      box.value = conv && typeof conv.system === 'string' ? conv.system : '';
+      q('[data-talk-system-box]').open = Boolean(box.value);
+      q('[data-talk-system-note]').textContent = '';
     }
     if (conv && conv.error) fail(conv.error);
-    status(conv && conv.busy ? 'Working…' : S.sending ? 'Sending…' : '');
+    status(conv && conv.busy ? 'Working… Send now steers the reply or queues after it.' : S.sending ? 'Sending…' : '');
     controls();
   }
 
@@ -252,7 +304,11 @@
   function controls() {
     const busy = Boolean(S.conv && S.conv.busy);
     const text = q('#talk-text').value.trim(), pics = draft().images.length;
-    q('[data-talk-send]').disabled = !S.backend || busy || S.sending || !chosenRoute() || (!text && !pics);
+    // While a reply runs, Send stays: the message is steered into it when its provider steers, else queued after it.
+    const sendBtn = q('[data-talk-send]');
+    const running = busy && S.conv ? providerOf(S.conv.provider) : null;
+    sendBtn.textContent = !busy ? 'Send' : running && running.steer === true ? 'Steer' : 'Queue';
+    sendBtn.disabled = !S.backend || S.sending || !chosenRoute() || (!text && !pics);
     q('[data-talk-cancel]').disabled = !S.backend || !busy;
     const jobBtn = q('[data-talk-job] button[type="submit"]');
     jobBtn.disabled = !S.backend || !S.current;
@@ -271,6 +327,11 @@
     const text = box.value.trim();
     const d = draft();
     const images = d.images.map(({ name, mime, data }) => ({ name, mime, data }));
+    const system = q('#talk-system').value;
+    if (new TextEncoder().encode(system).length > MAX_SYSTEM_BYTES) { fail('The system prompt is over 64 KiB.'); return; }
+    // a new conversation takes the prompt with its first message; an open one only when it was edited
+    const saved = S.current && S.conv && typeof S.conv.system === 'string' ? S.conv.system : '';
+    const withSystem = S.current ? system !== saved : Boolean(system.trim());
     S.sending = true; controls(); status('Sending…');
     const mine = S;
     try {
@@ -282,13 +343,18 @@
         S.drafts.delete('');
         S.current = id; store.set('conv', id);
       }
-      await api('conversations/' + encodeURIComponent(id) + '/send', { text, provider: route.provider, model: route.model, images });
+      const body = { text, provider: route.provider, model: route.model, images };
+      if (withSystem) body.system = system;
+      const sent = await api('conversations/' + encodeURIComponent(id) + '/send', body);
+      if (withSystem && S.conv && S.current === id) S.conv.system = system;
+      const how = sent && (sent.delivery === 'steered' || sent.delivery === 'queued') ? sent.delivery : '';
       if (S !== mine) return;
       store.set('route', routeValue(route.provider, route.model));
       S.drafts.delete(id);
       box.value = '';
       renderPreviews();
       fail('');
+      if (how) status(how === 'steered' ? 'Steered into the running reply.' : 'Queued after the running reply.');
       if (S.conv) S.conv.busy = true;
       await loadConversations().catch(() => {});
       S.sending = false;
@@ -310,6 +376,13 @@
     S = { root, providers: [], convs: [], current: store.get('conv'), conv: null, sig: '', timer: 0, drafts: new Map(),
           sending: false, backend: false };
     root.dataset.ready = '1';
+    // The log keeps its latest message in view while you are at its foot, also when the composer grows or shrinks
+    // under it (an opened system prompt, a picture, the model filter); scroll up and it stays where you put it.
+    const log = q('[data-talk-messages]');
+    S.stick = true;
+    log.addEventListener('scroll', () => { if (S && S.root === root) S.stick = log.scrollHeight - log.clientHeight - log.scrollTop < 24; });
+    S.resize = new ResizeObserver(() => { if (S && S.root === root && S.stick) log.scrollTop = log.scrollHeight; });
+    S.resize.observe(log);
     const text = q('#talk-text'), form = q('[data-talk-composer]');
     form.addEventListener('submit', send);
     text.addEventListener('input', controls);
@@ -327,6 +400,19 @@
     const file = q('[data-talk-file]');
     file.addEventListener('change', () => { addImages([...file.files]); file.value = ''; });
     q('[data-talk-route]').addEventListener('change', controls);
+    q('[data-talk-model-q]').addEventListener('input', filterModels);
+    q('[data-talk-system-save]').addEventListener('click', () => {
+      const system = q('#talk-system').value, note = q('[data-talk-system-note]');
+      if (new TextEncoder().encode(system).length > MAX_SYSTEM_BYTES) { fail('The system prompt is over 64 KiB.'); return; }
+      if (!S.current) { note.textContent = 'It is sent with your first message.'; return; }
+      note.textContent = '';
+      const id = S.current;
+      act(async () => {
+        await api('conversations/' + encodeURIComponent(id) + '/system', { system });
+        if (S.conv && S.current === id) S.conv.system = system;
+        note.textContent = 'Saved.';
+      }, 'Saving the system prompt');
+    });
     q('[data-talk-cancel]').addEventListener('click', () => act(async () => {
       await api('conversations/' + encodeURIComponent(S.current) + '/cancel', {});
       await refresh();
@@ -443,6 +529,7 @@
   function stop() {
     if (!S) return;
     clearTimeout(S.timer);
+    if (S.resize) S.resize.disconnect();
     S = null;
   }
 

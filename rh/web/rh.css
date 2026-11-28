@@ -743,12 +743,6 @@ html[data-live-app] :is(.when, .mono:not(code, pre, input, textarea), .coord-lin
 
 /* Navigation and the queue share one sidebar. */
 .lane { min-width: 0; margin-top: 16px; }
-.lane-head { min-height: 32px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 0 6px 4px; }
-.lane-head h2 { font-size: 13px; color: var(--muted); font-weight: 600; }
-.lane-head select { max-width: 112px; padding: 3px; background: transparent; border: 0; cursor: pointer;
-  color: var(--faint); font-size: 12px; }
-.lane-head select:hover { color: var(--text); }
 .lane .empty { padding: 8px; color: var(--faint); font-size: 12px; line-height: 16px; }
 .lane .empty b { font: inherit; }
 .lane .group .head { height: 24px; padding: 0 7px; background: transparent; }
@@ -1031,6 +1025,7 @@ dialog.settings:has(.settings-body.scrolled) header::after {
   box-shadow: inset 0 1px 2px rgb(0 0 0 / .35), inset 0 0 0 1px rgb(255 255 255 / .05); }
 .mode-tabs [role="tab"] { position: relative; z-index: 1; border-radius: 7px; font: 500 12.5px/1 var(--ui);
   color: rgb(255 255 255 / .55); transition: color .15s; }
+.mode-tabs .mode-track, .mode-tabs [role="tab"] > .ic { display: none; }  /* the plain theme's switch */
 .mode-tabs [role="tab"]:hover { color: rgb(255 255 255 / .85); }
 .mode-tabs [role="tab"][aria-selected="true"] { color: #fff; }
 .mode-tabs::before { content: ""; position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px);
@@ -1043,9 +1038,7 @@ html[data-mode="research"] .jobs .row:is([data-where="mac"], [data-where="cloud"
 html[data-mode="coding"] .jobs .group:not(:has(.row:not([data-where="chat"]))),
 html[data-mode="research"] .jobs .group:not(:has(.row:not([data-where="mac"], [data-where="cloud"]))) { display: none; }
 html[data-mode="coding"] select[name="kind"] option[value="gpt-chat"],
-html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]),
-html[data-mode="coding"] [data-job-filter] option[value="chat"] { display: none; }
-html[data-mode="research"] [data-job-filter] { display: none; }
+html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
 html[data-live-app] .pane:has(.sea-page) { background: transparent; }
 html[data-mode="research"] .jobs .list:not(:has(.row[data-where="chat"]))::after,
 html[data-mode="coding"] .jobs .list:not(:has(.row:is([data-where="mac"], [data-where="cloud"])))::after {
@@ -1131,35 +1124,34 @@ html[data-live-app] .sea-page::before { background: radial-gradient(ellipse at c
 
 /* Menus in the harness's own glass, not the system's blue list (where the browser can style a select). */
 @supports (appearance: base-select) {
-  :is(.worker-picker, .compose-tools) select, select[data-job-filter] { appearance: base-select; }
-  :is(.worker-picker, .compose-tools) select::picker(select), select[data-job-filter]::picker(select) {
+  :is(.worker-picker, .compose-tools) select { appearance: base-select; }
+  :is(.worker-picker, .compose-tools) select::picker(select)::picker(select) {
     appearance: base-select; min-width: 228px; margin-block: 6px; padding: 5px; border-radius: 12px;
     border: 1px solid rgb(255 255 255 / .1); color: var(--text);
     background: linear-gradient(180deg, rgb(255 255 255 / .06), rgb(255 255 255 / .02)), rgb(16 18 26 / .95);
     -webkit-backdrop-filter: blur(40px) saturate(160%); backdrop-filter: blur(40px) saturate(160%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / .16), 0 24px 60px -12px rgb(0 0 0 / .7);
     opacity: 0; translate: 0 4px; transition: opacity .14s, translate .14s, overlay .14s allow-discrete, display .14s allow-discrete; }
-  :is(.worker-picker, .compose-tools) select:open::picker(select), select[data-job-filter]:open::picker(select) {
+  :is(.worker-picker, .compose-tools) select:open::picker(select):open::picker(select) {
     opacity: 1; translate: 0 0; }
   @starting-style {
-    :is(.worker-picker, .compose-tools) select:open::picker(select), select[data-job-filter]:open::picker(select) {
+    :is(.worker-picker, .compose-tools) select:open::picker(select):open::picker(select) {
       opacity: 0; translate: 0 4px; }
   }
-  :is(.worker-picker, .compose-tools) select option, select[data-job-filter] option {
+  :is(.worker-picker, .compose-tools) select option option {
     display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 10px; border-radius: 8px;
     font: 13px/1.2 var(--ui); color: rgb(255 255 255 / .78); background: transparent; cursor: pointer; outline: none; }
-  :is(.worker-picker, .compose-tools) select option:is(:hover, :focus-visible), select[data-job-filter] option:is(:hover, :focus-visible) {
+  :is(.worker-picker, .compose-tools) select option:is(:hover, :focus-visible) option:is(:hover, :focus-visible) {
     background: rgb(255 255 255 / .08); color: #fff; }
-  :is(.worker-picker, .compose-tools) select option:checked, select[data-job-filter] option:checked {
+  :is(.worker-picker, .compose-tools) select option:checked option:checked {
     background: rgb(255 255 255 / .12); color: #fff; }
-  :is(.worker-picker, .compose-tools) select option::checkmark, select[data-job-filter] option::checkmark {
+  :is(.worker-picker, .compose-tools) select option::checkmark option::checkmark {
     order: 1; margin-left: auto; font-size: 12px; color: rgb(255 255 255 / .7); }
-  :is(.worker-picker, .compose-tools) select::picker-icon, select[data-job-filter]::picker-icon {
+  :is(.worker-picker, .compose-tools) select::picker-icon::picker-icon {
     color: rgb(255 255 255 / .5); transition: rotate .15s; }
-  :is(.worker-picker, .compose-tools) select:open::picker-icon, select[data-job-filter]:open::picker-icon { rotate: 180deg; }
+  :is(.worker-picker, .compose-tools) select:open::picker-icon:open::picker-icon { rotate: 180deg; }
   html[data-mode="coding"] select[name="kind"] option[value="gpt-chat"],
-  html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]),
-  html[data-mode="coding"] select[data-job-filter] option[value="chat"] { display: none; }
+  html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
 }
 
 .lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
@@ -1279,10 +1271,10 @@ html.lg-on[data-live-app] .app > .side.side { border: 0; border-radius: 0;
   html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
 }
 @supports (appearance: base-select) {
-  :is(.worker-picker, .c-row) select::picker-icon, select[data-job-filter]::picker-icon {
+  :is(.worker-picker, .c-row) select::picker-icon::picker-icon {
     content: ""; width: 5px; height: 5px; margin: 0 3px 3px 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
     rotate: 45deg; transition: rotate .15s, translate .15s; }
-  :is(.worker-picker, .c-row) select:open::picker-icon, select[data-job-filter]:open::picker-icon {
+  :is(.worker-picker, .c-row) select:open::picker-icon:open::picker-icon {
     rotate: 225deg; translate: 0 3px; }
 }
 /* The model picker is one pill: provider mark, model name, chevron; the whole pill lights on hover. */
@@ -1814,8 +1806,6 @@ body[data-open="new"] .ws .new-job { background: rgb(255 255 255 / .09); }
 }
 /* No key hints where there are no keys. */
 @media (pointer: coarse) { .pal kbd, .pal .p-f-r { display: none; } }
-/* The worker filter's chevron sits on its label's centre line. */
-select[data-job-filter]::picker-icon { margin: 4px 3px 0 6px; }
 /* Small secondary words on popovers stay readable. */
 .ef-ends, .ef-note { color: #a3a7b0; }
 /* The reply row never pushes its send button out: the model name gives way first, and a phone drops the worker note. */

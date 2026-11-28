@@ -2814,7 +2814,7 @@ class DashboardTest(unittest.TestCase):
                                    ("dataset.press", " data-press="), ("[data-tank]", " data-tank"),
                                    ("dataset.creatures", " data-creatures="),
                                    ("'data-still'", " data-still"),
-                                   ("'.ibx'", 'class="page ibx"'), ("[data-job-filter]", " data-job-filter "),
+                                   ("'.ibx'", 'class="page ibx"'),
                                    ("dataset.kind", " data-kind=")):  # '.n' bumps a count only where one shows
             with self.subTest(hook=in_script):
                 self.assertIn(in_script, dashboard.SCRIPT)
@@ -3666,7 +3666,7 @@ console.log(JSON.stringify([
             self.assertNotIn(word, dashboard.PLAIN)
         self.assertNotEqual(re.search(r'data-build="([^"]+)"', plain).group(1),
                             re.search(r'data-build="([^"]+)"', styled).group(1))
-        self.assertLessEqual(dashboard.PLAIN.count("\n"), 150)
+        self.assertLessEqual(dashboard.PLAIN.count("\n"), 200)
         self.assertNotIn("window.RHBackground = ", dashboard.SCRIPT)  # bg.js rides only with the styled page
 
     def test_the_palette_has_a_way_out_without_a_keyboard(self):
@@ -3935,7 +3935,8 @@ console.log(JSON.stringify([
         self.assertIn('<aside class="side"', sidebar)
         self.assertNotIn('class="jobs lane"', detail)
         lane = sidebar.split('<section class="jobs lane"', 1)[1]
-        self.assertIn('aria-label="Filter jobs by worker"', lane)
+        for gone in ("data-job-filter", "lane-head", "All workers"):  # the lane opens on its groups, no filter
+            self.assertNotIn(gone, lane)
         ahead = lane[lane.index('<div class="list">'):lane.index('<section class="s-g-needs group"')]
         self.assertNotIn("<section", ahead.replace('<p class="empty no-jobs"', ""))
         self.assertNotIn("<canvas", lane)
@@ -4140,7 +4141,7 @@ console.log(JSON.stringify([
         self.assertIn('data-where="chat"', row)
         self.assertIn("Ask GPT Pro, then paste its reply", text(row))
         self.assertIn(">Ask GPT Pro</a>", row)
-        self.assertIn('<option value="chat">GPT Pro</option>', home)
+        self.assertNotIn('<option value="chat">GPT Pro</option>', home)  # the lane has no worker filter
         spec = {"id": "deep-dive", "kind": "gpt-chat", "brief": "Compare the three pacing designs.",
                 "model": {"requested": "gpt-6.1-sol-pro"}, "write_root": "runs/deep-dive/"}
         page = dashboard.render(opened(view, "deep-dive", kind="gpt-chat", spec=spec), NOW, token=TOKEN)
@@ -4808,10 +4809,10 @@ class TalkPageTest(unittest.TestCase):
         self.assertIn("<title>Chat · Research harness</title>", page)
         self.assertIn('data-open="talk"', page)
         body = pane(page)
-        self.assertIn("data-talk ", body)
+        self.assertIn("data-talk>", body)
         tags = Page(body).tags
         textarea = [a for t, a in tags if t == "textarea"]
-        self.assertEqual([a.get("name") for a in textarea], ["text"])
+        self.assertEqual([a.get("name") for a in textarea], ["system", "text"])  # the system prompt, then the message
         files = [a for t, a in tags if t == "input" and a.get("type") == "file"]
         self.assertEqual(len(files), 1)
         self.assertEqual(set(files[0]["accept"].split(",")), {"image/png", "image/jpeg", "image/webp", "image/gif"})
@@ -4829,6 +4830,28 @@ class TalkPageTest(unittest.TestCase):
         self.assertIn('value="gpt-6.1-sol" data-route="codex-cloud"', job)
         self.assertIn('value="claude-opus-5-5" data-route="local-agent"', job)
         self.assertIn('role="alert" hidden', body)  # where talk.js says the backend is missing
+
+    def test_the_chat_page_takes_v01s_layout_and_the_new_chat_controls(self):
+        # The conversations in a column of their own, the messages in a log between the header and the composer, and
+        # the composer carrying the model picker, a model filter and the system prompt. A page that loses any of
+        # them, or a talk.js that stops sending the prompt, steering or queueing, or tagging delivered messages, fails.
+        body = pane(self.talk())
+        side = re.search(r'<aside class="talk-side".*?</aside>', body, re.S).group(0)
+        self.assertIn("data-talk-convs", side)
+        self.assertIn("data-talk-new", side)
+        main = re.search(r'<section class="talk-main".*?</section>', body, re.S).group(0)
+        self.assertLess(main.index('class="talk-head"'), main.index("data-talk-messages"))
+        self.assertLess(main.index("data-talk-messages"), main.index("data-talk-composer"))
+        composer = re.search(r"<form[^>]*data-talk-composer>.*?</form>", body, re.S).group(0)
+        for hook in ("data-talk-route", "data-talk-model-q", "data-talk-system-box", 'id="talk-system"',
+                     "data-talk-system-save", "data-talk-send", "data-talk-cancel"):
+            self.assertIn(hook, composer)
+        source = (dashboard._WEB / "talk.js").read_text(encoding="utf-8")
+        for said in ("'/system'", "body.system = system", "'Steer'", "'Queue'", "'steered'", "'queued'", "steer === true"):
+            self.assertIn(said, source)
+        # sending stays open while a reply runs: the busy flag never disables Send
+        self.assertIn("sendBtn.disabled = ", source)
+        self.assertNotRegex(source, r"sendBtn\.disabled = [^;]*\bbusy\b")
 
     def test_the_api_key_input_is_a_password_field_that_never_holds_a_value(self):
         body = pane(self.talk())

@@ -21,7 +21,7 @@ const light = matchMedia('(prefers-color-scheme: light)');
 const compact = matchMedia('(max-width: 900px)');
 const sidebarToggle = $('.sidebar-toggle');
 const byKey = (k, r = document) => r.querySelector('[data-key="' + CSS.escape(k) + '"]');
-let skew = 0, inflight = 0, failures = 0, timer = 0, stash = null, ended = false, moving = 0, show = '', kind = '';
+let skew = 0, inflight = 0, failures = 0, timer = 0, stash = null, ended = false, moving = 0, kind = '';
 
 const span = s => s < 60 ? s + ' s' : s < 3600 ? Math.floor(s / 60) + ' min'
   : s < 86400 ? Math.floor(s / 3600) + ' h' : Math.floor(s / 86400) + ' d';
@@ -665,11 +665,6 @@ function more(b) {
 
 function filter() {
   // Filter the existing lists without fetching another page.
-  const jobs = $('.side .jobs');
-  if (jobs) {
-    if (show) jobs.dataset.show = show; else delete jobs.dataset.show;
-    $('[data-job-filter]', jobs).value = show;
-  }
   // The open job's row in the lane is lit; the server marks it, and this keeps it right as pages swap.
   const here = document.body.dataset.here || '';
   for (const r of $$('.lane .row[data-key]')) {
@@ -1155,10 +1150,11 @@ function applyMode() {
     }
     requireCommand(kind);
   }
-  if (show && (mode === 'research') !== (show === 'chat')) { show = ''; filter(); }
 }
 document.addEventListener('click', e => {
-  const tab = e.target.closest('[role="tab"][data-mode]');
+  // the plain theme's switch track between the two tabs flips to the other one
+  const tab = e.target.closest('[role="tab"][data-mode]')
+    || (e.target.closest('.mode-tabs .mode-track') && $(`.mode-tabs [data-mode]:not([data-mode="${mode}"])`));
   if (!tab || tab.dataset.mode === mode) return;
   mode = tab.dataset.mode;
   try { localStorage.setItem('rh-mode', mode); } catch { /* the choice lasts this page only */ }
@@ -1233,10 +1229,7 @@ function chooseBackground(choice) {
   });
 }
 document.addEventListener('change', e => {
-  if (e.target.matches('[data-job-filter]')) {
-    show = e.target.value;
-    filter();
-  } else if (e.target.matches('form.compose select[name="kind"]')) {
+  if (e.target.matches('form.compose select[name="kind"]')) {
     requireCommand(e.target);
   } else if (e.target.matches('[data-appearance] input:is([name="background"], [name="tint"])')) {
     chooseBackground(e.target);

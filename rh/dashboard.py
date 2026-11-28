@@ -3309,7 +3309,8 @@ def _settings(ctx, preset, tint="cobalt", theme="styled"):
             'Keyboard shortcuts <kbd>?</kbd></button></footer></div></dialog>' + _team_dialog(ctx))
 
 
-_TALK_ROUTES = (("local-agent", "Local agent"), ("codex-cloud", "Codex cloud"), ("gpt-chat", "GPT chat"))
+_TALK_ROUTES = (("local-agent", "Local agent"), ("local-shell", "Shell: runs your last message"),
+                ("codex-cloud", "Codex cloud"), ("gpt-chat", "GPT chat"))
 
 
 def _talk_pane(view, ctx, feedback):
@@ -3356,7 +3357,7 @@ def _talk_pane(view, ctx, feedback):
     keys = ('<details><summary>API keys</summary><form method="post" action="/talk" data-talk-keys>'
             '<p><label>Provider <select name="provider" data-talk-key-provider></select></label> '
             '<label>Key <input type="password" name="key" autocomplete="off" required></label> '
-            '<button type="submit">Save key</button></p><p data-talk-key-note role="status"></p></form>'
+            '<button type="submit">Save key</button> <button type="button" data-talk-key-remove>Remove key</button></p><p data-talk-key-note role="status"></p></form>'
             '<ul data-talk-keylist></ul></details>')
     rename = ('<dialog data-talk-rename-dialog aria-labelledby="talk-rename-h"><form method="dialog">'
               '<h2 id="talk-rename-h">Rename conversation</h2><p><label>Title <input type="text" name="title" '
@@ -3365,6 +3366,9 @@ def _talk_pane(view, ctx, feedback):
     body = (f'<p data-talk-error role="alert" hidden></p><noscript><p>The chat needs JavaScript.</p></noscript>'
             f'{convs}{messages}<p data-talk-status role="status">Loading chat…</p>{composer}{job}{keys}{rename}')
     return (_top('<h1 tabindex="-1">Chat</h1>') + feedback
+            # One rule so a phone-width screen keeps every control inside the page in either theme.
+            + '<style>[data-talk] :is(textarea,select,input){max-width:100%;box-sizing:border-box}'
+              '[data-talk] textarea{width:100%}</style>'
             + f'<div class="page talk" data-talk style="padding:16px;overflow:auto">{body}</div>')
 
 

@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from rh import config, contract, markdown
+from rh import chat, config, contract, markdown
 from rh.ledger import Ledger, TERMINAL
 
 API_PATH = "/talk/api"
@@ -166,7 +166,8 @@ class Talk:
         for provider, (label, table) in CLI_MODELS.items():
             names = policy.get(table, {}).get("models", AGY_MODELS if provider == "agy" else ())
             providers.append({"id": provider, "label": label, "kind": "cli",
-                              "available": shutil.which(provider) is not None,
+                              # Only macOS's sandbox keeps a CLI turn away from keys.json and the repo.
+                              "available": sys.platform == "darwin" and shutil.which(provider) is not None,
                               "models": self._models(names, hidden, provider)})
         for provider, (label, names) in API_MODELS.items():
             catalog = policy.get("claude-local", {}).get("models", []) if provider == "anthropic" else names
@@ -357,9 +358,9 @@ class Talk:
         files = [str(folder / name) for message in messages for name in message["images"]]
         prompt = "Continue this conversation. Reply to the final user message.\n\n" + _transcript(
             messages, folder if provider in ("claude", "codex") else None)
-        env = {name: value for name, value in os.environ.items() if name not in {
-            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
-            "GOOGLE_API_KEY", "GEMINI_API_KEY", "CLAUDECODE"}}
+        # An allowlist, not a denylist: no other secret in the server's environment reaches a model's turn.
+        env = {name: value for name, value in os.environ.items()
+               if name in CLI_ENV or name.startswith(("LC_", "XDG_"))}
         env["RH_HOME"] = str(self.home)
         env["PYTHONPATH"] = str(config.REPO)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -374,11 +375,16 @@ class Talk:
             argv = cli_argv(provider, binary, model, files, last, prompt_file)
             # On macOS also enforce repo write protection and keep stored API keys outside the CLI's readable files.
             if sys.platform == "darwin":
-                repos = {str(config.REPO.resolve()), str(Path(self.cfg["repo"]["path"]).resolve())}
-                deny_write = " ".join(f"(subpath {json.dumps(path, ensure_ascii=False)})" for path in sorted(repos))
+                home = self.home.resolve()
+                repos = {str(config.REPO.resolve()), str(Path(self.cfg["repo"]["path"]).resolve()), str(home)}
+                # Renaming keys.json, or a folder above it, would move it out from under the read deny below.
+                above = sorted({str(parent) for parent in home.parents})
+                deny_write = " ".join([*(f"(subpath {json.dumps(path, ensure_ascii=False)})" for path in sorted(repos)),
+                                       *(f"(literal {json.dumps(path, ensure_ascii=False)})" for path in above)])
+                allow_work = f"(allow file-write* (subpath {json.dumps(str(Path(work).resolve()), ensure_ascii=False)}))"
                 key_path = json.dumps(str(self.home / "keys.json"), ensure_ascii=False)
                 temp_key = json.dumps("^" + re.escape(str(self.home / ".talk-keys-")), ensure_ascii=False)
-                profile = (f"(version 1)(allow default)(deny file-write* {deny_write})"
+                profile = (f"(version 1)(allow default)(deny file-write* {deny_write}){allow_work}"
                            f"(deny file-read-data (literal {key_path}) (regex {temp_key}))")
                 argv = ["/usr/bin/sandbox-exec", "-p", profile, *argv]
             if cancelled.is_set():
@@ -430,8 +436,11 @@ class Talk:
                 continue
             receipt = ledger.receipt(jid) or {}
             summary = receipt.get("summary") or receipt.get("detail") or job["detail"] or job["state"]
+            # A GPT Pro reply is saved whole beside the job; its receipt keeps only the first sentence.
+            if job["kind"] == "gpt-chat" and job["state"] == "done":
+                summary = (chat.read_reply(self.cfg, jid, 16000) or "").strip() or summary
             # Local agent answers live in their run directory, outside the receipt.
-            if job["kind"] == "local-shell" and job["state"] == "done" and not receipt.get("summary"):
+            elif job["kind"] == "local-shell" and job["state"] == "done" and not receipt.get("summary"):
                 root = (self.home / "runs" / jid).resolve()
                 path = root / "answer.md"
                 if root.is_relative_to((self.home / "runs").resolve()) and path.is_file() and not path.is_symlink():
@@ -472,6 +481,18 @@ def _research():
         return None
 
 
+DEVIN_BRIDGE = """import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from rh import agent
+binary, model, prompt, answer = sys.argv[2:6]
+extra = [] if model == "default" else ["--model", model]
+sys.exit(agent._devin(binary, Path.cwd(), Path(prompt).read_text(encoding="utf-8"), extra, Path(answer)))
+"""
+CLI_ENV = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM", "TZ",
+           "CLAUDE_CONFIG_DIR", "CODEX_HOME"}
+
+
 def cli_argv(provider, binary, model, images, last, prompt_file):
     extra = ["--model", model] if model != "default" else []
     research = _research() is not None if provider in ("codex", "claude") else False
@@ -484,16 +505,25 @@ def cli_argv(provider, binary, model, images, last, prompt_file):
                 "-c", 'forced_login_method="chatgpt"', "-c", "features.shell_tool=false", "-c", 'web_search="disabled"',
                 "--output-last-message", str(last), *extra, *mcp, *pictures, "-"]
     if provider == "claude":
+        allowed = [*(["mcp__research__search_papers", "mcp__research__fetch_url"] if research else []),
+                   *(["Read"] if images else [])]
         mcp = (["--mcp-config", json.dumps({"mcpServers": {"research": {
-            "command": "python3", "args": ["-m", "rh", "research-mcp"]}}}),
-                "--allowed-tools", "mcp__research__search_papers,mcp__research__fetch_url"] if research else [])
+            "command": "python3", "args": ["-m", "rh", "research-mcp"]}}})] if research else [])
+        # Pictures sit in the conversation's folder, outside the turn's working folder, where Read is refused.
+        folders = sorted({str(Path(path).parent) for path in images})
         return [binary, "-p", *extra, "--permission-mode", "default", "--output-format", "text",
                 "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", *mcp,
+                *(["--allowed-tools", ",".join(allowed)] if allowed else []),
+                *(item for folder in folders for item in ("--add-dir", folder)),
                 "--tools", "Read" if images else ""]
     if provider == "devin":
-        return [binary, *extra, "--permission-mode", "auto", "--sandbox", "--prompt-file", str(prompt_file), "--print"]
-    return [binary, *extra, "--mode", "plan", "--sandbox", "--disable-slash-commands",
-            "--input-format", "stream-json", "--output-format", "stream-json"]
+        # `devin --print` refuses any folder not trusted interactively, and every turn gets a new one. `devin acp`
+        # does not ask, and the harness's ACP driver allows reads and only edits inside the turn's folder.
+        return [sys.executable, "-I", "-c", DEVIN_BRIDGE, str(config.REPO), binary, model, str(prompt_file), str(last)]
+    # --print takes the prompt as its value; empty, it reads the stream-json turn from stdin. Plan mode is left out:
+    # in it agy writes a plan instead of answering. The sandbox around every CLI turn still holds.
+    return [binary, *extra, "--sandbox", "--disable-slash-commands",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
 
 
 def _api_history(provider, messages, folder):

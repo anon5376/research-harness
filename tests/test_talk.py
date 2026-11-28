@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from rh import config, serve, talk
+from rh import chat as gpt_chat, config, serve, talk
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XnFEAAAAASUVORK5CYII=")
@@ -45,14 +45,36 @@ class TestStorageAndCLI(unittest.TestCase):
         self.chat = talk.Talk(self.cfg)
         self.bin = Path(home) / "bin"
         self.bin.mkdir()
-        self.enterContext(patch.dict(os.environ, {"PATH": str(self.bin)}))
+        self.enterContext(patch.dict(os.environ, {"PATH": str(self.bin), "DEVIN_API_KEY": "not-for-models"}))
         self.enterContext(patch.object(talk, "_research", return_value=SimpleNamespace(TOOLS=[RESEARCH])))
         self.addCleanup(self.chat.close)
 
     def fake(self, provider):
         executable = self.bin / provider
-        executable.write_text(f"#!{sys.executable}\n" + """
+        if provider == "devin":  # chat drives `devin acp`, so this one speaks ACP over stdio
+            executable.write_text(f"#!{sys.executable}\n" + """
 import json
+import os
+import sys
+def send(**m):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **m}) + "\\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "initialize":
+        send(id=m["id"], result={"protocolVersion": 1})
+    elif m["method"] == "session/new":
+        send(id=m["id"], result={"sessionId": "s1", "configOptions": []})
+    elif m["method"] == "session/prompt":
+        text = json.dumps({"argv": sys.argv[1:], "prompt": m["params"]["prompt"][0]["text"], "env": sorted(os.environ)})
+        send(method="session/update", params={"update": {"sessionUpdate": "agent_message_chunk",
+                                                         "content": {"type": "text", "text": text}}})
+        send(id=m["id"], result={"stopReason": "end_turn"})
+""", encoding="utf-8")
+            executable.chmod(0o700)
+            return
+        executable.write_text(f"#!{sys.executable}\nREPO = {str(config.REPO)!r}\n" + """
+import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -63,7 +85,17 @@ if "--input-format" in sys.argv:
     prompt = json.loads(prompt)["message"]["content"]
 if "stay busy" in prompt:
     time.sleep(20)
-reply = json.dumps({"argv": sys.argv[1:], "prompt": prompt})
+escape = {}
+if "try escape" in prompt:  # what a prompt-injected turn would try: move keys.json out from under the read deny
+    keys = Path(os.environ["RH_HOME"]) / "keys.json"
+    for name, attempt in [("read", lambda: keys.read_text()), ("rename", lambda: keys.rename(keys.with_name("moved"))),
+                          ("repo", lambda: (Path(REPO) / "planted").write_text("x"))]:
+        try:
+            attempt()
+            escape[name] = "allowed"
+        except OSError:
+            escape[name] = "refused"
+reply = json.dumps({"argv": sys.argv[1:], "prompt": prompt, "env": sorted(os.environ), "escape": escape})
 if "--output-format" in sys.argv and sys.argv[sys.argv.index("--output-format") + 1] == "stream-json":
     reply = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": reply}})
 print(reply)
@@ -78,8 +110,8 @@ print(reply)
         for provider, model, guard in [
             ("claude", CLAUDE_MODEL, ["--permission-mode", "default"]),
             ("codex", "gpt-6.1-sol", ["--sandbox", "read-only"]),
-            ("devin", "swe-2-high", ["--permission-mode", "auto"]),
-            ("agy", "gemini-4-neon-high", ["--mode", "plan"]),
+            ("devin", "swe-2-high", ["acp", "--model"]),
+            ("agy", "gemini-4-neon-high", ["--input-format", "stream-json"]),
         ]:
             with self.subTest(provider=provider):
                 self.fake(provider)
@@ -95,6 +127,8 @@ print(reply)
                 if model != "default":
                     self.assertEqual(argv[argv.index("--model") + 1], model)
                 self.assertIn("User: an offline turn", reply["prompt"])
+                self.assertNotIn("DEVIN_API_KEY", reply["env"])  # only allowlisted variables reach a turn
+                self.assertIn("HOME", reply["env"])
                 if provider == "claude":
                     mcp = json.loads(argv[argv.index("--mcp-config") + 1])
                     self.assertEqual(mcp["mcpServers"]["research"],
@@ -103,8 +137,13 @@ print(reply)
                     # Without plan mode, these are what keep a chat turn from editing or running anything.
                     self.assertEqual(argv[argv.index("--tools") + 1], "Read")
                     self.assertEqual(argv[argv.index("--allowed-tools") + 1],
-                                     "mcp__research__search_papers,mcp__research__fetch_url")
+                                     "mcp__research__search_papers,mcp__research__fetch_url,Read")
+                    # the picture's folder, so Read may open it from outside the turn's working folder
+                    self.assertEqual(argv[argv.index("--add-dir") + 1], str(self.chat.root / cid))
                     self.assertNotIn("bypassPermissions", argv)
+                elif provider == "agy":
+                    self.assertEqual(argv[-1], "--print=")  # an empty prompt flag: the turn comes on stdin
+                    self.assertNotIn("plan", argv)
                 elif provider == "codex":
                     self.assertIn('mcp_servers.research.command="python3"', argv)
                     self.assertIn('mcp_servers.research.args=["-m","rh","research-mcp"]', argv)
@@ -112,6 +151,26 @@ print(reply)
         with patch.object(talk, "_research", return_value=None):
             self.assertNotIn("--mcp-config", talk.cli_argv("claude", "claude", CLAUDE_MODEL, [],
                                                           Path("out"), Path("prompt")))
+
+    def test_cli_chat_needs_the_macos_sandbox(self):
+        self.fake("claude")
+        with patch.object(talk.sys, "platform", "linux"):
+            self.assertFalse(any(p["available"] for p in self.chat.providers() if p["kind"] == "cli"))
+        if sys.platform == "darwin":
+            self.assertTrue(next(p for p in self.chat.providers() if p["id"] == "claude")["available"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is macOS only")
+    def test_a_turn_cannot_read_move_or_plant(self):
+        self.fake("claude")
+        self.chat.save_key({"provider": "openai", "key": "sk-test-not-real-0000"})
+        cid = self.chat.create({})
+        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "try escape"})
+        result = finish(lambda: self.chat.get(cid))
+        self.assertNotIn("error", result)
+        escape = json.loads(result["messages"][-1]["text"])["escape"]
+        self.assertEqual(escape, {"read": "refused", "rename": "refused", "repo": "refused"})
+        self.assertTrue((self.chat.home / "keys.json").is_file())
+        self.assertFalse((config.REPO / "planted").exists())
 
     def test_assistant_replies_carry_rendered_html(self):
         cid = self.chat.create({})
@@ -298,7 +357,8 @@ class TestTalkHTTP(unittest.TestCase):
             chat = finish(lambda: self.request("GET", path)[1])
         self.assertEqual(chat["messages"][-1]["text"], "An answer [redacted]")
         image, = chat["messages"][0]["images"]
-        self.assertEqual(self.request("GET", image.split("?")[0], token=False)[0], 403)
+        self.assertNotIn("?", image)  # the page adds the token once; a second t= is refused as ambiguous
+        self.assertEqual(self.request("GET", image, token=False)[0], 403)
         self.assertEqual(self.request("GET", image, raw_response=True), (200, "image/png", PNG))
         self.assertEqual(self.request("POST", path + "/cancel")[0], 200)
         self.assertEqual(self.request("POST", path + "/job", {"kind": "local-agent", "model": "invalid"})[0], 400)
@@ -312,13 +372,13 @@ class TestTalkHTTP(unittest.TestCase):
             ledger.set_state(job_id, "ready")
             ledger.set_state(job_id, "launching")
             ledger.set_state(job_id, "handoff")
-            ledger.finish(job_id, "done", {"route": "chat", "checks": [], "model_requested": "gpt-6-pro",
-                                          "model_served": None, "ended": 10, "summary": "Job result"})
+            # The real paste path: its receipt keeps only the first sentence, the whole reply sits in reply.md.
+            gpt_chat.save_reply(self.server.talk.cfg, ledger, job_id, "Job result. A second sentence the chat needs.", 10)
         for _ in range(2):
             job_messages = [m for m in self.request("GET", path)[1]["messages"] if m["role"] == "job"]
             self.assertEqual(len(job_messages), 2)
             self.assertEqual(job_messages[-1]["job"], {"id": job_id, "state": "done"})
-            self.assertEqual(job_messages[-1]["text"], "Job result")
+            self.assertEqual(job_messages[-1]["text"], "Job result. A second sentence the chat needs.")
         self.assertEqual(self.request("POST", talk.KEYS, {"provider": "openai", "key": ""})[0], 200)
         self.assertEqual(json.loads(keyfile.read_text()), {})
         self.assertEqual(self.request("POST", path + "/delete", {})[0], 200)

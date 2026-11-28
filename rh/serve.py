@@ -1133,7 +1133,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 elif path == talk.CONVERSATIONS:
                     value = direct_chat.conversations()
                 elif len(parts) == 5 and path.startswith(talk.CONVERSATIONS + "/") and talk.ID.fullmatch(parts[4]):
-                    value = direct_chat.get(parts[4], "?" + query)
+                    value = direct_chat.get(parts[4])
                 elif len(parts) == 5 and parts[1:3] == ["talk", "image"]:
                     data, mime = direct_chat.image(*parts[3:])
                     self.reply(200, data, content_type=mime)

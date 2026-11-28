@@ -4819,7 +4819,9 @@ class TalkPageTest(unittest.TestCase):
         self.assertIn("<summary>Make this a job</summary>", body)
         job = re.search(r"<form[^>]*data-talk-job>.*?</form>", body, re.S).group(0)
         kinds = re.findall(r'<option value="([^"]*)">', re.search(r'<select name="kind">.*?</select>', job).group(0))
-        self.assertEqual(kinds, ["local-agent", "codex-cloud", "gpt-chat"])
+        self.assertEqual(kinds, ["local-agent", "local-shell", "codex-cloud", "gpt-chat"])
+        self.assertIn("data-talk-key-remove", body)  # a saved key can be taken back out
+        self.assertIn("[data-talk] :is(textarea,select,input){max-width:100%", body)  # nothing runs off a phone
         for field in ('type="checkbox" name="swarm"', 'name="repo"', 'name="check"', 'name="effort"'):
             self.assertIn(field, job)
         # the policy's models, each tied to the route it runs on

@@ -396,6 +396,17 @@
         renderProviders();
       }, 'Saving the key');
     });
+    q('[data-talk-key-remove]').addEventListener('click', () => {
+      const provider = q('[data-talk-key-provider]').value, note = q('[data-talk-key-note]');
+      if (!provider) return;
+      note.textContent = '';
+      act(async () => {
+        await api('keys', { provider, key: '' });  // an empty key deletes the stored one
+        note.textContent = 'Key removed.';
+        S.providers = (await api('providers')) || [];
+        renderProviders();
+      }, 'Removing the key');
+    });
     boot();
   }
 

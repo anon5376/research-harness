@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS inbox(
 CREATE TABLE IF NOT EXISTS routes(
   route TEXT PRIMARY KEY, healthy INTEGER NOT NULL, failures INTEGER NOT NULL, next_try REAL NOT NULL,
   last_status TEXT NOT NULL, retry_after REAL, updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, role TEXT NOT NULL,
+  text TEXT NOT NULL, data TEXT NOT NULL, ts REAL NOT NULL, pending_job TEXT);
+CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation, id);
 """
 _JOB_FIELDS = {"route", "external_id", "external_url", "pinned_sha", "heartbeat", "started"}
 

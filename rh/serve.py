@@ -23,7 +23,7 @@ import tomllib
 import urllib.parse
 import webbrowser
 
-from rh import chat, cli, config, contract, dashboard, gitx, goals, hierarchy, lease, oslock, seats
+from rh import chat, cli, config, contract, dashboard, gitx, goals, hierarchy, lease, oslock, seats, talk
 from rh.ledger import TERMINAL, Ledger
 from rh.supervisor import AlreadyRunning, single_instance
 
@@ -47,7 +47,7 @@ _HOST_TTL = 2.0  # seconds a reading of this machine's load and memory pressure 
 _SETTLED = 86400  # how far back the Inbox looks for settled items
 _POSTS = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", "/tick", "/job", "/job/cancel",
           "/checks", "/again", "/setup", "/handoff", "/reply", "/appearance", "/settings/swarm",
-          "/settings/swarm-presets", "/settings/swarm-active", "/settings/models")
+          "/settings/swarm-presets", "/settings/swarm-active", "/settings/models", *talk.POSTS)
 # The app's check pace: every _FAST seconds for _BURST seconds after something changes; every _BUSY seconds while a
 # job is about to start or a job on this machine runs, or every _SHARED when a cloud job is also live, because each
 # pass asks Codex about it; otherwise at the supervisor's own interval. While rh supervise holds the lock, the app
@@ -539,6 +539,20 @@ def _action(cfg, path, fields):
     return ["supervise", "--once"]  # /tick without the app's checks, checked by the request handler
 
 
+def _submit_job(cfg, fields, swarm_check=None):
+    """Submit the composer fields from either the form or a conversation."""
+    fields.pop("swarm", None)  # only a brief that starts with /swarm asks for one
+    if (brief := _swarm_brief(fields)) is not None:
+        fields["brief"], fields["swarm"] = [brief], ["1"]
+        if swarm_check:
+            shlex.split(swarm_check)
+            cfg = {**cfg, "swarm": {**cfg.get("swarm", {}), "check": swarm_check}}
+    _auto_id(cfg, fields)
+    made = _value(fields, "id").strip() + (".best" if "swarm" in fields else "")
+    code, output = _call(cfg, _action(cfg, "/job", fields))
+    return made, code, output
+
+
 def _swarm_said(swarm):
     swarm = swarm if isinstance(swarm, dict) else {}
     models = [m for m in swarm.get("models") or [] if isinstance(m, str)]
@@ -993,6 +1007,7 @@ class _Checks:
 
 class _Server(http.server.HTTPServer):
     checks = None
+    talk = None
 
     def server_bind(self):
         # HTTPServer asks the resolver for the host's full name, which can hang on a machine whose reverse lookup
@@ -1006,6 +1021,8 @@ class _Server(http.server.HTTPServer):
         super().serve_forever(poll_interval)
 
     def server_close(self):
+        if self.talk:
+            self.talk.close()
         if self.checks:
             self.checks.stop()
         super().server_close()
@@ -1023,6 +1040,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
     # Two first opens of a new ledger at once (the loop's and a page's) can fail with "database is locked", so the
     # ledger is created here, before either runs.
     Ledger(Path(cfg["home"]) / "ledger.db").close()
+    direct_chat = talk.Talk(cfg)
     loop = _Checks(cfg, supervisor) if checks else None
     spec_text = None  # `rh env spec`, read once, for the Codex cloud setup card
     host_seen = [0.0, None]  # when this machine was last read, and what it said
@@ -1104,6 +1122,92 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             values = fields.get("t", [])
             return len(values) == 1 and secrets.compare_digest(values[0].encode(), token.encode())
 
+        def json_reply(self, code, value):
+            self.reply(code, json.dumps(value), content_type="application/json; charset=utf-8")
+
+        def talk_get(self, path):
+            parts = path.split("/")
+            try:
+                if path == talk.API_PATH + "/providers":
+                    value = direct_chat.providers()
+                elif path == talk.CONVERSATIONS:
+                    value = direct_chat.conversations()
+                elif len(parts) == 5 and path.startswith(talk.CONVERSATIONS + "/") and talk.ID.fullmatch(parts[4]):
+                    value = direct_chat.get(parts[4], "?" + query)
+                elif len(parts) == 5 and parts[1:3] == ["talk", "image"]:
+                    data, mime = direct_chat.image(*parts[3:])
+                    self.reply(200, data, content_type=mime)
+                    return
+                else:
+                    raise talk.TalkError("route not found", 404)
+            except talk.TalkError as error:
+                self.json_reply(error.status, {"error": str(error)})
+            except OSError:
+                self.json_reply(500, {"error": "chat storage unavailable"})
+            else:
+                self.json_reply(200, value)
+
+        def talk_job(self, cid, data):
+            brief, last_user = direct_chat.job_brief(cid)
+            fields = {name: [talk._string(data, name)] for name in ("kind", "model", "effort")}
+            repo = talk._string(data, "repo")
+            if repo and Path(repo).expanduser().resolve() != Path(cfg["repo"]["path"]).resolve():
+                fields["input_path"] = [repo]
+            check = talk._string(data, "check")
+            swarm = data.get("swarm", False)
+            if not isinstance(swarm, bool):
+                raise talk.TalkError("swarm must be true or false")
+            swarm = swarm or bool(_SWARM.match(last_user))
+            fields["brief"] = ["/swarm\n" + brief if swarm else brief]
+            if not swarm:
+                fields["accept"] = [check]
+                if _value(fields, "kind") == "local-shell":
+                    if not last_user.strip():
+                        raise talk.TalkError("for a shell job, enter the command as your last message")
+                    fields["command"] = [last_user]
+            made, code, output = _submit_job(cfg, fields, swarm_check=check)
+            if code:
+                raise talk.TalkError(output.strip()[:2000] or "job creation failed")
+            direct_chat.link_job(cid, made)
+            if loop:
+                loop.nudge()
+            return made
+
+        def talk_post(self, path, action, raw):
+            status, value = 200, {"ok": True}
+            try:
+                data = json.loads(raw) if raw else {}
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object")
+                if path == talk.CONVERSATIONS:
+                    value = {"id": direct_chat.create(data)}
+                elif path == talk.KEYS:
+                    direct_chat.save_key(data)
+                elif action:
+                    cid, name = action.groups()
+                    if name == "send":
+                        direct_chat.send(cid, data)
+                        status = 202
+                    elif name == "cancel":
+                        direct_chat.cancel(cid)
+                    elif name == "rename":
+                        direct_chat.rename(cid, data)
+                    elif name == "delete":
+                        direct_chat.delete(cid)
+                    elif name == "job":
+                        value = {"job": self.talk_job(cid, data)}
+                else:
+                    raise talk.TalkError("route not found", 404)
+            except talk.TalkError as error:
+                status, value = error.status, {"error": str(error)}
+            except (UnicodeError, json.JSONDecodeError, RecursionError):
+                status, value = 400, {"error": "invalid JSON"}
+            except (ValueError, contract.ContractError) as error:
+                status, value = 400, {"error": str(error)}
+            except OSError:
+                status, value = 500, {"error": "chat storage unavailable"}
+            self.json_reply(status, value)
+
         def page(self, extra=None, status=200):
             """Render the app over the status view plus `extra`, and hand it the last action's result once."""
             nonlocal last_result
@@ -1184,6 +1288,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             query_fields = urllib.parse.parse_qs(target.query, keep_blank_values=True)
             if not self.valid_token(query_fields):
                 self.reply(403)
+                return
+            if target.path.startswith((talk.API_PATH + "/", "/talk/image/")):
+                self.talk_get(target.path)
                 return
             parts = target.path.split("/")
             if target.path == "/models/devin":
@@ -1302,6 +1409,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if origins and origins != ["http://" + self.headers["Host"]]:
                 self.reply(403)
                 return
+            target = urllib.parse.urlsplit(self.path)
+            path = target.path
+            chat_post = path.startswith(talk.API_PATH + "/")
+            action = talk.ACTION.fullmatch(path) if chat_post else None
+            if chat_post and not self.valid_token(urllib.parse.parse_qs(target.query, keep_blank_values=True)):
+                self.reply(403)
+                return
             lengths = self.headers.get_all("Content-Length", [])
             if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
                 self.reply(400)
@@ -1314,7 +1428,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if length > _MAX_BODY:
                 self.reply(413)
                 return
-            if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            content_type = "application/json" if chat_post else "application/x-www-form-urlencoded"
+            if (length or not chat_post) and self.headers.get_content_type() != content_type:
                 self.reply(415)
                 return
             if self.headers.get("Transfer-Encoding"):
@@ -1326,6 +1441,12 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 if len(raw) != length:
                     self.reply(400)
                     return
+                if chat_post:
+                    if path not in _POSTS and action is None:
+                        self.json_reply(404, {"error": "route not found"})
+                    else:
+                        self.talk_post(path, action, raw)
+                    return
                 fields = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True,
                                               encoding="utf-8", errors="strict")
             except (UnicodeError, ValueError):
@@ -1334,8 +1455,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if not self.valid_token(fields):
                 self.reply(403)
                 return
-            path = urllib.parse.urlsplit(self.path).path
-            if path not in _POSTS or (path == "/checks" and not loop):
+            if path not in _POSTS or path in talk.POSTS or (path == "/checks" and not loop):
                 self.reply(404)
                 return
             if path == "/settings/models":
@@ -1443,15 +1563,11 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             else:
                 try:
                     if path == "/job":
-                        fields.pop("swarm", None)  # only a brief that starts with /swarm asks for one
-                        if (brief := _swarm_brief(fields)) is not None:
-                            fields["brief"], fields["swarm"] = [brief], ["1"]
-                        _auto_id(cfg, fields)
-                    if path in ("/job", "/again"):
-                        made = (_value(fields, "id").strip() + (".best" if "swarm" in fields else "") if path == "/job"
-                                else _again(cfg, _value(fields, "job"), "")[0])
-                    argv = _action(cfg, path, fields)
-                    code, output = _call(cfg, argv)
+                        made, code, output = _submit_job(cfg, fields)
+                    else:
+                        if path == "/again":
+                            made = _again(cfg, _value(fields, "job"), "")[0]
+                        code, output = _call(cfg, _action(cfg, path, fields))
                 except (OSError, ValueError, contract.ContractError) as error:
                     code, output = 1, f"rh: {error}"
                 if code == 0 and path == "/setup":
@@ -1475,6 +1591,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
 
     server = _Server((host, port), Handler)
     server.checks = loop
+    server.talk = direct_chat
     return server, f"http://127.0.0.1:{server.server_port}{page_path}"
 
 

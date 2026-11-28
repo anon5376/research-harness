@@ -484,7 +484,7 @@ def cli_argv(provider, binary, model, images, last, prompt_file):
         mcp = (["--mcp-config", json.dumps({"mcpServers": {"research": {
             "command": "python3", "args": ["-m", "rh", "research-mcp"]}}}),
                 "--allowed-tools", "mcp__research__search_papers,mcp__research__fetch_url"] if research else [])
-        return [binary, "-p", *extra, "--permission-mode", "plan", "--output-format", "text",
+        return [binary, "-p", *extra, "--permission-mode", "default", "--output-format", "text",
                 "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", *mcp,
                 "--tools", "Read" if images else ""]
     if provider == "devin":

@@ -76,7 +76,7 @@ print(reply)
         self.assertFalse(before["codex"]["available"])
         self.assertEqual([m["id"] for m in before["codex"]["models"]], ["gpt-6.1-sol"])
         for provider, model, guard in [
-            ("claude", CLAUDE_MODEL, ["--permission-mode", "plan"]),
+            ("claude", CLAUDE_MODEL, ["--permission-mode", "default"]),
             ("codex", "gpt-6.1-sol", ["--sandbox", "read-only"]),
             ("devin", "swe-2-high", ["--permission-mode", "auto"]),
             ("agy", "gemini-4-neon-high", ["--mode", "plan"]),
@@ -100,6 +100,11 @@ print(reply)
                     self.assertEqual(mcp["mcpServers"]["research"],
                                      {"command": "python3", "args": ["-m", "rh", "research-mcp"]})
                     self.assertIn("Attachments on disk", reply["prompt"])
+                    # Without plan mode, these are what keep a chat turn from editing or running anything.
+                    self.assertEqual(argv[argv.index("--tools") + 1], "Read")
+                    self.assertEqual(argv[argv.index("--allowed-tools") + 1],
+                                     "mcp__research__search_papers,mcp__research__fetch_url")
+                    self.assertNotIn("bypassPermissions", argv)
                 elif provider == "codex":
                     self.assertIn('mcp_servers.research.command="python3"', argv)
                     self.assertIn('mcp_servers.research.args=["-m","rh","research-mcp"]', argv)

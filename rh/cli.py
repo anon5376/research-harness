@@ -105,6 +105,8 @@ def main(argv=None):
                        "run it through OpenAI's tunnel-client (docs/gpt-pro-mcp.md)")
     p.add_argument("--tunnel", action="store_true", help="run tunnel-client with this server as its stdio command")
 
+    sub.add_parser("research-mcp", help="MCP server over stdio for paper search and public page reading")
+
     p = sub.add_parser("land", help="commit a done cloud job's diff on local branch cloud/<job> (never pushes)")
     p.add_argument("id")
 
@@ -149,6 +151,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
     cfg = None
     try:
+        if args.cmd == "research-mcp":
+            from rh import mcp
+            return mcp.run_stdio(mcp.ResearchServer())
         cfg = config.load()
         return COMMANDS[args.cmd](args, cfg)
     except (LedgerError, contract.ContractError, gitx.GitError, ValueError, OSError) as e:

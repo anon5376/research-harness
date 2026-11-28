@@ -11,6 +11,7 @@ import ssl
 import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -19,6 +20,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 MAX_BYTES = 2 * 1024 * 1024
 PAGE_WINDOW = 12_000
 MAX_REDIRECTS = 5
+MAX_LINKS = 500
 FETCH_TIMEOUT = 20
 REDIRECTS = {301, 302, 303, 307, 308}
 ARXIV = "https://export.arxiv.org/api/query"
@@ -84,6 +86,10 @@ def _normal_url(value):
             raise FetchError("URLs with embedded credentials are unavailable.")
         if not url.hostname:
             raise ValueError
+        # Python's IDNA 2003 codec maps these to other letters (faß.de becomes fass.de, a different site), where
+        # browsers keep them; refuse them rather than fetch a host nobody named.
+        if any(char in url.hostname for char in "\u00df\u03c2\u200c\u200d"):
+            raise FetchError("This web address uses characters it cannot safely look up. Use its xn-- form.")
         host = url.hostname.encode("idna").decode("ascii").lower()
         if ":" in host and "%" not in host:
             host = f"[{ipaddress.IPv6Address(host)}]"
@@ -269,7 +275,7 @@ def _clean(text):
 
 
 class _HTMLText(HTMLParser):
-    hidden = {"script", "style", "noscript", "svg", "template", "iframe", "head", "title"}
+    hidden = {"script", "style", "noscript", "svg", "template", "iframe", "title"}
     blocks = set("p div section article main header footer nav aside ul ol table tr blockquote pre "
                  "figure figcaption dl dt dd h1 h2 h3 h4 h5 h6".split())
 
@@ -304,7 +310,7 @@ class _HTMLText(HTMLParser):
         if tag == "a" and self.anchor:
             href, start = self.anchor
             self.anchor = None
-            if href and len(self.links) < 30:
+            if href and len(self.links) < MAX_LINKS:
                 try:
                     url = _normal_url(urljoin(self.url, href))
                 except (FetchError, ValueError):
@@ -363,8 +369,8 @@ def _fetch_url(args, seen, opener):
         parts.extend(["", f"For more, call fetch_url with offset {end}."])
     if links and offset == 0:
         parts.extend(["", "Links on this page:"])
-        parts.extend(f"- {label or '(no text)'} — {link}" for link, label in links.items())
-        seen.update(links)
+        parts.extend(f"- {label or '(no text)'} — {link}" for link, label in list(links.items())[:30])
+    seen.update(links)  # as v0.1: a link is fetchable once read, whichever part of the page was shown
     seen.add(url)
     return "\n".join(parts), [url]
 
@@ -459,17 +465,23 @@ def _search_papers(args, seen, opener):
     chosen = _PAPER_SOURCES.values() if source == "all" else [_PAPER_SOURCES[source]]
     blocks, sources, notices = [], [], []
     succeeded = False
-    for name, search in chosen:
+
+    def attempt(item):
         try:
-            papers = search(query.strip(), limit, opener)
+            return item[1](query.strip(), limit, opener), None
         except FetchError as error:
-            notices.append(f"{name} search failed: {error}")
-            continue
+            return None, str(error)
         except (OSError, http.client.HTTPException):
-            notices.append(f"{name} search failed: Could not reach the service.")
-            continue
+            return None, "Could not reach the service."
         except (TypeError, ValueError, AttributeError, KeyError, IndexError, ET.ParseError, RecursionError):
-            notices.append(f"{name} search failed: unexpected response.")
+            return None, "unexpected response."
+
+    chosen = list(chosen)
+    with ThreadPoolExecutor(max_workers=len(chosen)) as pool:  # the sources at once, as v0.1 did
+        outcomes = list(pool.map(attempt, chosen))
+    for (name, _), (papers, failure) in zip(chosen, outcomes):
+        if failure is not None:
+            notices.append(f"{name} search failed: {failure}")
             continue
         succeeded = True
         count = len(blocks)

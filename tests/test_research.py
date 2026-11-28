@@ -26,9 +26,9 @@ def json_page(url, data):
     return research.Page(url, json.dumps(data).encode(), "application/json")
 
 
-def answer(address):
+def answer(address, port=443):
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    target = (address, 443, 0, 0) if family == socket.AF_INET6 else (address, 443)
+    target = (address, port, 0, 0) if family == socket.AF_INET6 else (address, port)
     return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", target
 
 
@@ -85,6 +85,22 @@ class ResearchTests(unittest.TestCase):
         self.assertTrue(blocked["is_error"])
         self.assertIn("appear in the conversation", blocked["text"])
         self.assertEqual(blocked["sources"], [])
+
+    def test_review_regressions_idn_head_and_late_links(self):
+        # faß.de and fass.de are different sites; Python's codec would quietly turn one into the other
+        with self.assertRaisesRegex(research.FetchError, "xn--"):
+            research._normal_url("https://faß.de/")
+        self.assertEqual(research._normal_url("https://bücher.de/"), "https://xn--bcher-kva.de/")
+        long_text = "word " * 4000  # past the first window, so the links are on a later part of the page
+        body = (f"<html><head><title>T</title><body><p>Hello body</p><p>{long_text}</p>"
+                '<a href="/next">Next</a></body></html>').encode()
+        seen = {PAPER_URL}
+        opener = lambda url, *, accept: research.Page(url, body, "text/html")
+        first = research.run("fetch_url", {"url": PAPER_URL}, set(seen), opener=opener)
+        self.assertIn("Hello body", first["text"])  # no </head>, and the body is still read
+        late = research.run("fetch_url", {"url": PAPER_URL, "offset": 12000}, seen, opener=opener)
+        self.assertFalse(late["is_error"])
+        self.assertIn("https://arxiv.org/next", seen)  # read from a later window, and fetchable all the same
 
     def test_search_reports_partial_failure_and_returns_pubmed_and_crossref(self):
         def opener(url, *, accept):
@@ -207,13 +223,14 @@ class SafeGetTests(unittest.TestCase):
     def test_redirect_target_is_resolved_and_checked_before_a_second_connection(self):
         sock = response(b"HTTP/1.1 302 Found\r\nLocation: http://next.example/page\r\nContent-Length: 0\r\n\r\n")
         with (patch.object(research.socket, "getaddrinfo",
-                           side_effect=[[answer("8.8.8.8")], [answer("192.168.1.1")]]) as resolver,
+                           side_effect=lambda host, port, **_: [answer({"example.org": "8.8.8.8"}.get(host, "192.168.1.1"),
+                                                                        port)]) as resolver,
               patch.object(research.socket, "socket", return_value=sock) as connect):
             with self.assertRaisesRegex(research.FetchError, "private network"):
                 research.safe_get("http://example.org/article")
         self.assertEqual([call.args[0] for call in resolver.call_args_list], ["example.org", "next.example"])
         connect.assert_called_once()
-        sock.connect.assert_called_once_with(("8.8.8.8", 443))
+        sock.connect.assert_called_once_with(("8.8.8.8", 80))  # an http: URL's port, not https's
 
     def test_https_uses_original_hostname_and_caps_body(self):
         data = b"a" * (research.MAX_BYTES + 1)

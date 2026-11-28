@@ -113,6 +113,17 @@ print(reply)
             self.assertNotIn("--mcp-config", talk.cli_argv("claude", "claude", CLAUDE_MODEL, [],
                                                           Path("out"), Path("prompt")))
 
+    def test_assistant_replies_carry_rendered_html(self):
+        cid = self.chat.create({})
+        with self.chat.ledger() as ledger, ledger._tx():
+            talk.Talk._append(ledger, cid, "user", "**not rendered**")
+            talk.Talk._append(ledger, cid, "assistant", "**bold** $x^2$ <script>", html="<script>stored</script>")
+        user, reply = self.chat.get(cid)["messages"]
+        self.assertNotIn("html", user)
+        self.assertIn("<strong>bold</strong>", reply["html"])
+        self.assertIn("<math", reply["html"])
+        self.assertNotIn("<script", reply["html"])  # stored data cannot stand in for the renderer's output
+
     def test_storage_attachment_validation_and_cancel(self):
         self.fake("claude")
         cid = self.chat.create({"title": "before"})

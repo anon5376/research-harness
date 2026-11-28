@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from rh import config, contract
+from rh import config, contract, markdown
 from rh.ledger import Ledger, TERMINAL
 
 API_PATH = "/talk/api"
@@ -221,6 +221,9 @@ class Talk:
             messages = self._messages(ledger, cid)
             for message in messages:
                 message["images"] = [f"/talk/image/{cid}/{name}{image_query}" for name in message["images"]]
+                message.pop("html", None)  # only the renderer below writes html; stored data never does
+                if message["role"] == "assistant":
+                    message["html"] = markdown.render(message["text"])
             result = {key: row[key] for key in ("id", "title", "provider", "model")}
             return {**result, "busy": cid in self.turns, "messages": messages,
                     **({"error": row["error"]} if row["error"] else {})}

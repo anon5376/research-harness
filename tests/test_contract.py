@@ -138,13 +138,15 @@ class PreflightTest(unittest.TestCase):
         ok = spec('[model]\nrequested = "gpt-6.1-sol"\nspeed = "standard"\neffort = "max"', kind="codex-cloud")
         self.assertEqual(decide(ok).verdict, "ready")
         below = spec('[model]\nrequested = "gpt-6.1-terra"\nspeed = "standard"\neffort = "extra-high"', kind="codex-cloud")
-        self.assertEqual(decide(below).verdict, "hold")
+        self.assertEqual(decide(below).verdict, "ready")  # since 28 Nov any effort, light to ultra
+        unknown = spec('[model]\nrequested = "gpt-6.1-terra"\nspeed = "standard"\neffort = "turbo"', kind="codex-cloud")
+        self.assertEqual(decide(unknown).verdict, "hold")
         fast = spec('[model]\nrequested = "gpt-6.1-sol"\nspeed = "fast"', kind="codex-cloud")
         self.assertEqual(decide(fast).verdict, "hold")
         astra = spec('[model]\nrequested = "gpt-6-astra"\nspeed = "standard"\neffort = "extra-high"', kind="codex-cloud")
         self.assertEqual(decide(astra).verdict, "hold")
         lazy = spec('[model]\nrequested = "gpt-6.1-sol"\nspeed = "standard"\neffort = "light"', kind="codex-cloud")
-        self.assertEqual(decide(lazy).verdict, "hold")
+        self.assertEqual(decide(lazy).verdict, "ready")
 
     def test_cloud_job_waits_for_pinned_commit(self):
         d = decide(spec(kind="codex-cloud"), View(pinned=(False, "commit not on origin/main: push pending")))

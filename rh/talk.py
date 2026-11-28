@@ -352,6 +352,11 @@ class Talk:
                             files.append(name)
                             image.write(data)
                     extra = {"delivery": "steering" if steer else "queued"} if busy else {}
+                    # A chat opened with "New chat" takes its name from its first message, as v0.1 did.
+                    if (self._row(ledger, cid)["title"] == "New conversation" and text
+                            and not ledger.db.execute("SELECT 1 FROM messages WHERE conversation=?", (cid,)).fetchone()):
+                        ledger.db.execute("UPDATE conversations SET title=? WHERE id=?",
+                                          (text.splitlines()[0][:80], cid))
                     self._append(ledger, cid, "user", text, images=files, **extra)
                     row = ledger.db.execute("SELECT max(id) FROM messages WHERE conversation=?", (cid,)).fetchone()[0]
                     if system is not None:
@@ -455,7 +460,7 @@ class Talk:
             if answer is not None and not cancelled.is_set():
                 if not answer.strip():
                     raise TalkError("model returned an empty reply")
-                append("assistant", answer.strip())
+                append("assistant", answer.strip(), provider=provider, model=model)
         except TalkError as failure:
             error = str(failure)
         except Exception:
@@ -589,7 +594,7 @@ class Talk:
                             text = "".join(part.get("text", "") for part in message.get("content") or []
                                            if isinstance(part, dict) and part.get("type") == "text").strip()
                             if text:
-                                append("assistant", text)
+                                append("assistant", text, provider="pi", model=model)
                                 replies += 1
                             if message.get("stopReason") in ("error", "aborted"):  # partial text is not an answer
                                 raise TalkError("pi: " + str(message.get("errorMessage") or "the model failed")[:500])

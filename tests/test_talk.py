@@ -228,6 +228,8 @@ sys.stdin.read()
         self.assertEqual((steer["text"], steer["delivery"]), ("change course", "steered"))
         self.assertEqual(heard["text"], "heard: change course")
         self.assertEqual(result["provider"], "pi")  # a steer joins the running turn; it does not switch models
+        self.assertEqual((reply["provider"], reply["model"]), ("pi", "openai-codex/gpt-6.2-sol"))  # the reply's byline
+        self.assertEqual(result["title"], "wait for steer")  # named after its first message
 
     def test_pi_failures_end_the_turn_with_pi_s_error(self):
         self.fake_pi()

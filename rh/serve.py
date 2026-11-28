@@ -1313,6 +1313,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 self.page()
             elif target.path == "/new":
                 self.page({"open": None, "new": True})
+            elif target.path == "/talk":
+                self.page({"open": None, "talk": True})
             elif target.path == "/inbox":
                 self.page({"open": None, "box": True})
             elif len(parts) == 3 and parts[1] == "inbox" and re.fullmatch(r"[0-9]{1,12}", parts[2]):

@@ -22,8 +22,10 @@ from rh import hierarchy
 # The look and the client ship beside this module; rh serve sends the fonts from rh/web/fonts (see FONTS).
 _WEB = Path(__file__).with_name("web")
 STYLE = (_WEB / "rh.css").read_text(encoding="utf-8")
-# bg.js draws the halftone field; it rides in front of app.js so /app.js stays the one script.
-SCRIPT = "\n".join((_WEB / name).read_text(encoding="utf-8") for name in ("bg.js", "app.js", "team.js", "live.js"))
+# bg.js draws the halftone field; it rides in front of app.js so /app.js stays the one script. talk.js runs the Chat
+# page and does nothing on any other.
+SCRIPT = "\n".join((_WEB / name).read_text(encoding="utf-8")
+                   for name in ("bg.js", "app.js", "team.js", "live.js", "talk.js"))
 # A live page compares this with each page it fetches and reloads when they differ, so a restarted server never
 # pours new markup into a page still wearing the old stylesheet and script.
 BUILD = format(zlib.crc32((STYLE + SCRIPT).encode("utf-8")), "08x")
@@ -3124,6 +3126,7 @@ def _palette(jobs, ctx, keys):
     pages = [("today", "Today", "the jobs and who is working", "/"), ("inbox", "Inbox", "what waits on you", "/inbox")]
     if ctx["can_add"]:
         pages.append(("new", "New job", "describe it, pick where it runs", "/new"))
+        pages.append(("chat", "Chat", "talk to a model, then make it a job", "/talk"))
     pages.append(("step", "Every action as a plain form", "for when the script is off", "/actions"))
     rows.append('<p class="p-sec">Go to</p>')
     rows += [f'<a class="p-row" role="option" href="{_url(ctx, path)}"{"" if path == "/actions" else " data-nav"}>'
@@ -3159,6 +3162,8 @@ def _sidebar(ctx, view, page, wait, queue):
               f'{_ic("search")}</button><button type="button" class="icon-btn side-collapse" data-collapse-side '
               f'aria-label="Hide the sidebar" title="Hide the sidebar">{_ic("sidebar")}</button></span>{new}')
         links = [("inbox", "Inbox", "/inbox", page.startswith("inbox"))]
+        if ctx["can_add"]:
+            links.append(("chat", "Chat", "/talk", page == "talk"))
         current = ' aria-current="page"'
         nav = "".join(f'<a href="{_url(ctx, path)}" data-nav{current if here else ""}>{_ic(icon)}<span>{word}</span>'
                       + (f'<b class="count num" data-need="{wait}" aria-label="{_need_word(wait)}">{wait}</b>'
@@ -3295,6 +3300,65 @@ def _settings(ctx, preset, tint="cobalt"):
             'Keyboard shortcuts <kbd>?</kbd></button></footer></div></dialog>' + _team_dialog(ctx))
 
 
+_TALK_ROUTES = (("local-agent", "Local agent"), ("codex-cloud", "Codex cloud"), ("gpt-chat", "GPT chat"))
+
+
+def _talk_pane(view, ctx, feedback):
+    """Chat: the shell rh/web/talk.js fills from /talk/api. Plain native controls; the script owns every list, and the
+    API keys input is a password field that is never given a value."""
+    policy = view.get("job_policy") if isinstance(view.get("job_policy"), dict) else {}
+    groups = []
+    for route, word in _TALK_ROUTES:
+        for prov, prov_word, models in _model_routes(policy).get(route, []):
+            label = word + (f" · {prov_word}" if prov_word else "")
+            options = "".join(f'<option value="{_text(m)}" data-route="{route}">{_text(_names([m]))}</option>'
+                              for m in models if isinstance(m, str))
+            if options:
+                groups.append(f'<optgroup label="{_text(label)}" data-route="{route}">{options}</optgroup>')
+    routes = "".join(f'<option value="{key}">{word}</option>' for key, word in _TALK_ROUTES)
+    efforts = '<option value="">Default</option>' + "".join(f'<option value="{k}">{w}</option>' for k, w in _EFFORTS)
+    convs = ('<section aria-labelledby="talk-convs-h"><h2 id="talk-convs-h">Conversations</h2>'
+             '<p><button type="button" data-talk-new>New chat</button> '
+             '<button type="button" data-talk-rename disabled>Rename</button> '
+             '<button type="button" data-talk-delete disabled>Delete</button></p>'
+             '<ul data-talk-convs></ul></section>')
+    messages = ('<section aria-labelledby="talk-title"><h2 id="talk-title" data-talk-title>Messages</h2>'
+                '<ol data-talk-messages></ol></section>')
+    composer = ('<form method="post" action="/talk" data-talk-composer><fieldset><legend>Message</legend>'
+                '<p><label>Model <select name="route" data-talk-route><option value="">Loading…</option></select>'
+                '</label></p>'
+                '<p><label for="talk-text">Your message</label><br><textarea id="talk-text" name="text" rows="4" '
+                'cols="60" placeholder="Enter sends, Shift+Enter adds a line"></textarea></p>'
+                '<p><label>Attach images <input type="file" name="images" data-talk-file multiple '
+                'accept="image/png,image/jpeg,image/webp,image/gif"></label></p>'
+                '<ul data-talk-previews></ul><p data-talk-images-note role="status"></p>'
+                '<p><button type="submit" data-talk-send>Send</button> '
+                '<button type="button" data-talk-cancel disabled>Cancel</button></p></fieldset></form>')
+    job = ('<details><summary>Make this a job</summary><form method="post" action="/talk" data-talk-job>'
+           f'<p><label>Route <select name="kind">{routes}</select></label> '
+           '<label><input type="checkbox" name="swarm"> Swarm</label></p>'
+           f'<p><label>Model <select name="model"><option value="">Default for the route</option>{"".join(groups)}'
+           f'</select></label> <label>Effort <select name="effort">{efforts}</select></label></p>'
+           '<p><label>Repo <input type="text" name="repo" autocomplete="off" spellcheck="false" '
+           'placeholder="optional"></label> <label>Check <input type="text" name="check" autocomplete="off" '
+           'spellcheck="false" placeholder="optional, e.g. pytest -q"></label></p>'
+           '<p><button type="submit">Make this a job</button></p><p data-talk-job-note role="status"></p>'
+           '</form></details>')
+    keys = ('<details><summary>API keys</summary><form method="post" action="/talk" data-talk-keys>'
+            '<p><label>Provider <select name="provider" data-talk-key-provider></select></label> '
+            '<label>Key <input type="password" name="key" autocomplete="off" required></label> '
+            '<button type="submit">Save key</button></p><p data-talk-key-note role="status"></p></form>'
+            '<ul data-talk-keylist></ul></details>')
+    rename = ('<dialog data-talk-rename-dialog aria-labelledby="talk-rename-h"><form method="dialog">'
+              '<h2 id="talk-rename-h">Rename conversation</h2><p><label>Title <input type="text" name="title" '
+              'maxlength="200" autocomplete="off"></label></p><p><button value="save">Save</button> '
+              '<button value="cancel" formnovalidate>Cancel</button></p></form></dialog>')
+    body = (f'<p data-talk-error role="alert" hidden></p><noscript><p>The chat needs JavaScript.</p></noscript>'
+            f'{convs}{messages}<p data-talk-status role="status">Loading chat…</p>{composer}{job}{keys}{rename}')
+    return (_top('<h1 tabindex="-1">Chat</h1>') + feedback
+            + f'<div class="page talk" data-talk style="padding:16px;overflow:auto">{body}</div>')
+
+
 def render(view: dict, now: float, token: str | None = None, result=None) -> str:
     """Return one self-contained HTML5 page, escaping all supplied text. Without a token it is the static snapshot:
     no script and no controls. With one it is the live app, with forms and <script src="/app.js">. The view may also
@@ -3312,6 +3376,7 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     can_add = live and bool(view.get("can_add"))
     box = live and bool(view.get("box")) and not opened
     compose = can_add and bool(view.get("new")) and not opened and not box
+    talk = can_add and bool(view.get("talk")) and not opened and not box
     scopes, inbox = {}, view.get("inbox", [])
     for stop in view.get("stops", []):
         scopes.setdefault(str(stop["scope"]), []).append(stop)
@@ -3433,6 +3498,9 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     elif box:
         page, title = "inbox", "Inbox · Research harness"
         pane = _inbox_pane(view, ctx, feedback)
+    elif talk:
+        page, title = "talk", "Chat · Research harness"
+        pane = _talk_pane(view, ctx, feedback)
     elif compose:
         page, title = "new", "New job · Research harness"
         pane = _home(jobs, stop_rows, loose, view, ctx, feedback, "New job")

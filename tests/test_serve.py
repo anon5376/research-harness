@@ -550,7 +550,7 @@ class ServeTest(unittest.TestCase):
         item = self.chat_job()
         allowed = ("https://chatgpt.com/codex", "https://chatgpt.com/")
         links = set()
-        for path in ("/", "/new", "/inbox", f"/inbox/{item}", "/job/web-job", "/job/chat-job", "/actions"):
+        for path in ("/", "/new", "/talk", "/inbox", f"/inbox/{item}", "/job/web-job", "/job/chat-job", "/actions"):
             code, _, page = self.request(path)
             self.assertEqual(code, 200, path)
             for tag in re.findall(r"<script\b[^>]*>", page):

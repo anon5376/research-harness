@@ -4760,5 +4760,70 @@ console.log(JSON.stringify([
             self.assertFalse(dest.with_suffix(".html.tmp").exists())
 
 
+
+class TalkPageTest(unittest.TestCase):
+    """The Chat page at /talk: a plain shell talk.js fills, reached from the sidebar and the palette."""
+
+    def talk(self):
+        return dashboard.render({**live_view(), "talk": True, "job_policy": {
+            "codex-cloud": {"models": ["gpt-6.1-sol"]}, "claude-local": {"models": ["claude-opus-5-5"]}}},
+            NOW, token=TOKEN)
+
+    def test_the_chat_page_renders_its_shell(self):
+        page = self.talk()
+        self.assertIn("<title>Chat · Research harness</title>", page)
+        self.assertIn('data-open="talk"', page)
+        body = pane(page)
+        self.assertIn("data-talk ", body)
+        tags = Page(body).tags
+        textarea = [a for t, a in tags if t == "textarea"]
+        self.assertEqual([a.get("name") for a in textarea], ["text"])
+        files = [a for t, a in tags if t == "input" and a.get("type") == "file"]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(set(files[0]["accept"].split(",")), {"image/png", "image/jpeg", "image/webp", "image/gif"})
+        self.assertIn("multiple", files[0])
+        self.assertIn("<summary>Make this a job</summary>", body)
+        job = re.search(r"<form[^>]*data-talk-job>.*?</form>", body, re.S).group(0)
+        kinds = re.findall(r'<option value="([^"]*)">', re.search(r'<select name="kind">.*?</select>', job).group(0))
+        self.assertEqual(kinds, ["local-agent", "codex-cloud", "gpt-chat"])
+        for field in ('type="checkbox" name="swarm"', 'name="repo"', 'name="check"', 'name="effort"'):
+            self.assertIn(field, job)
+        # the policy's models, each tied to the route it runs on
+        self.assertIn('value="gpt-6.1-sol" data-route="codex-cloud"', job)
+        self.assertIn('value="claude-opus-5-5" data-route="local-agent"', job)
+        self.assertIn('role="alert" hidden', body)  # where talk.js says the backend is missing
+
+    def test_the_api_key_input_is_a_password_field_that_never_holds_a_value(self):
+        body = pane(self.talk())
+        self.assertIn("<summary>API keys</summary>", body)
+        keys = [a for t, a in Page(body).tags if t == "input" and a.get("name") == "key"]
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0].get("type"), "password")
+        self.assertNotIn("value", keys[0])
+        form = next(f for f in Forms(body).forms if "key" in f["fields"])
+        self.assertEqual(form["method"], "post")  # with the script off, a key never lands in a URL
+
+    def test_chat_has_a_nav_entry_and_a_palette_row(self):
+        href = f"/talk?t={TOKEN}"
+        home = dashboard.render(live_view(), NOW, token=TOKEN)
+        nav = re.search(r'<nav class="nav".*?</nav>', home, re.S).group(0)
+        self.assertRegex(nav, rf'<a href="{re.escape(href)}" data-nav>.*?<span>Chat</span></a>')
+        self.assertNotRegex(nav, r'href="/talk[^"]*" data-nav aria-current')
+        on_talk = re.search(r'<nav class="nav".*?</nav>', self.talk(), re.S).group(0)
+        self.assertRegex(on_talk, rf'<a href="{re.escape(href)}" data-nav aria-current="page">')
+        palette = re.search(r'<dialog class="pal".*?</dialog>', home, re.S).group(0)
+        self.assertIn(f'href="{href}" data-nav>', palette)
+        snapshot = dashboard.render(full_view(), NOW)
+        self.assertNotIn("/talk", snapshot)
+
+    def test_talk_js_rides_in_the_one_app_script(self):
+        page = self.talk()
+        self.assertEqual(re.findall(r'<script src="([^"]+)"', page), ["/app.js"])
+        source = (dashboard._WEB / "talk.js").read_text(encoding="utf-8")
+        self.assertIn(source, dashboard.SCRIPT)
+        self.assertIn("/talk/api/", source)
+        self.assertNotRegex(source, r"https?://(?!/)[a-z]")  # it loads nothing from off the machine
+
+
 if __name__ == "__main__":
     unittest.main()

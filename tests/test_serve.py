@@ -1269,6 +1269,55 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(re.findall(r'<div class="user-message"><span class="um-t">([^<]*)</span></div>', page),
                          ["Tidy the README.", "now the install part"])  # each ask once, no "Follow-up:" glue
 
+    def test_devin_catalog_offers_exact_variants_without_authorizing_them(self):
+        fusion = "fusion-claude-opus-5-5-high-fast-sidekick-gpt-5-6-luna-high-priority"
+        catalog = {"families": [
+            {"slug": "fusion", "family_label": "Fusion", "variants": [
+                {"model_uid": fusion, "label": "Fusion (Claude Opus 5.5 High Fast + GPT-5.6 Luna High Priority)",
+                 "cost_summary": "API pricing"},
+            ]},
+            {"slug": "gpt-5.6-luna", "family_label": "GPT-5.6 Luna", "variants": [
+                {"model_uid": "gpt-5-6-luna-high", "label": "GPT-5.6 Luna High"},
+                {"model_uid": "gpt-5-6-luna-high-priority", "label": "GPT-5.6 Luna High Priority"},
+            ]},
+        ]}
+        result = subprocess.CompletedProcess([], 0, json.dumps(catalog), "")
+        with patch("rh.serve.shutil.which", return_value="/usr/local/bin/devin"), \
+             patch("rh.serve.subprocess.run", return_value=result) as cli:
+            self.assertEqual(self.request("/models/devin", token=False)[0], 403)
+            code, _, body = self.request("/models/devin")
+            self.assertEqual(code, 200)
+            cli.assert_called_once()
+            self.assertEqual(cli.call_args.args[0][1:], ["models", "list", "--format", "json"])
+        models = json.loads(body)
+        self.assertEqual(models["fusion"], [
+            {"id": fusion, "lead": "Claude Opus 5.5", "effort": "high", "pair": "claude-opus-5-5/gpt-5-6-luna-high",
+             "sidekick": "GPT-5.6 Luna High", "fast": True, "price": "API pricing"},
+        ])
+        self.assertEqual(models["families"][0]["variants"][-1]["id"], "gpt-5-6-luna-high-priority")
+        self.assertTrue(models["families"][0]["variants"][-1]["fast"])
+        self.assertEqual({(v["effort"], v["edition"]) for v in models["families"][0]["variants"]},
+                         {("high", "gpt-5-6-luna")})
+        with patch("rh.serve.shutil.which", return_value="/usr/local/bin/devin"):
+            self.request("/job", {"id": "blocked-fusion", "kind": "local-agent", "model": fusion, "brief": "test"})
+        with self.ledger() as led:
+            self.assertIsNone(led.job("blocked-fusion"))
+
+    def test_composer_visibility_survives_a_new_server_and_keeps_a_model_per_route(self):
+        settings = "/settings/models"
+        model = {"model": "codex-cloud/openai/gpt-6.1-sol", "visible": "0"}
+        self.assertEqual(self.request(settings, model, token=False)[0], 403)
+        self.assertEqual(self.request(settings, model)[0], 204)
+        self.assertEqual(self.request(settings, {**model, "model": "codex-cloud/openai/gpt-6.1-terra"})[0], 400)
+        self.assertEqual(config.load(self.home)["composer"]["hidden_models"], [model["model"]])
+        server, url = self.serve.make_server(config.load(self.home), token=self.token, checks=False)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.assertIn('data-hidden-models="[&quot;codex-cloud/openai/gpt-6.1-sol&quot;]"',
+                      self.request(origin=url.split("/?")[0])[2])
+
     def test_setup_saves_the_environment_and_closes_its_step(self):
         # An environment ID that reaches the config unchecked, or a setup step left open after it is done, must fail.
         with self.ledger() as led:

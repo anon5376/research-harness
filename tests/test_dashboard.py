@@ -4040,6 +4040,37 @@ console.log(JSON.stringify([
                          ["gpt-chat", "local-agent", "codex-cloud", "local-shell"])
         self.assertRegex(chooser, r'value="gpt-chat"><svg[^>]*>.*?</svg>GPT Pro</option>')
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_devin_effort_and_speed_resolve_the_same_model_or_pair(self):
+        js = dashboard.SCRIPT
+        words = next(line for line in js.splitlines() if line.startswith("const EFFORT_WORDS"))
+        resolver = js[js.index("function devinEffortOptions("):js.index("function effortState(")]
+        case = """
+          const variant = (id, effort, fast = false, edition = 'swe') => ({id, effort, fast, edition});
+          const variants = [variant('swe-high', 'high'), variant('swe-max', 'max'),
+            variant('swe-high-fast', 'high', true), variant('swe-high-1m', 'high', false, 'swe-1m')];
+          const fusion = [
+            {...variant('pair-medium', 'medium'), pair: 'opus/swe-high'},
+            {...variant('pair-high', 'high'), pair: 'opus/swe-high'},
+            {...variant('different-sidekick', 'max'), pair: 'opus/swe-max'},
+            {...variant('pair-high-fast', 'high', true), pair: 'opus/swe-high'}];
+          const catalog = {families: [{variants}], fusion};
+          const ids = new Set(['swe-high','swe-max','swe-high-1m','pair-medium','pair-high',
+            'different-sidekick','pair-high-fast']);
+          console.log(JSON.stringify(['swe-high','swe-high-1m','pair-medium','pair-high'].map(id => {
+            const result = devinEffortOptions(catalog, id, ids);
+            return [result.levels, result.models, result.fastModel];
+          })));
+        """
+        result = subprocess.run(["node", "-e", words + "\n" + resolver + case],
+                                capture_output=True, text=True, timeout=10, check=True)
+        self.assertEqual(json.loads(result.stdout), [
+            [["high", "max"], {"high": "swe-high", "max": "swe-max"}, ""],
+            [["high"], {"high": "swe-high-1m"}, ""],
+            [["medium", "high"], {"medium": "pair-medium", "high": "pair-high"}, ""],
+            [["medium", "high"], {"medium": "pair-medium", "high": "pair-high"}, "pair-high-fast"],
+        ])
+
     def test_model_and_effort_menus_carry_their_own_choices(self):
         # A model menu holding effort levels, a model without the levels its CLI knows and the policy allows, or an
         # effort menu that does not start on the highest allowed level, must fail.

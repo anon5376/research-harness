@@ -47,7 +47,7 @@ _HOST_TTL = 2.0  # seconds a reading of this machine's load and memory pressure 
 _SETTLED = 86400  # how far back the Inbox looks for settled items
 _POSTS = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", "/tick", "/job", "/job/cancel",
           "/checks", "/again", "/setup", "/handoff", "/reply", "/appearance", "/settings/swarm",
-          "/settings/swarm-presets", "/settings/swarm-active")
+          "/settings/swarm-presets", "/settings/swarm-active", "/settings/models")
 # The app's check pace: every _FAST seconds for _BURST seconds after something changes; every _BUSY seconds while a
 # job is about to start or a job on this machine runs, or every _SHARED when a cloud job is also live, because each
 # pass asks Codex about it; otherwise at the supervisor's own interval. While rh supervise holds the lock, the app
@@ -55,6 +55,10 @@ _POSTS = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", 
 _FAST, _BURST, _BUSY, _SHARED, _RETRY = 1.5, 20, 3, 15, 5
 _TASK = re.compile(r"task_[A-Za-z0-9_]+")
 _ENV_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_FUSION_ID = re.compile(r"fusion-(.+)-(low|medium|high|xhigh|max)(-fast)?-sidekick-(.+)")
+_FAST_VARIANT = re.compile(r"-(?:fast|lightning|priority)(?=(?:-1m)?$)")
+_DEVIN_EFFORT = re.compile(r"-(none|minimal|low|medium|high|xhigh|max|thinking|ultra)(?=(?:-1m)?$)")
+_DEVIN_EFFORT_WORDS = {"low": "light", "xhigh": "extra-high"}
 _SETUP = "create and publish the cloud environment"  # how the supervisor's setup item begins
 
 
@@ -267,6 +271,63 @@ def _swarm_brief(fields):
     brief = _value(fields, "brief")
     found = _SWARM.match(brief)
     return brief[found.end():].strip() if found else None
+
+
+def _devin_catalog():
+    """Read account availability without starting a Devin session or changing launch policy."""
+    binary = shutil.which("devin")
+    if not binary:
+        raise ValueError("The Devin CLI is not installed.")
+    try:
+        result = subprocess.run([binary, "models", "list", "--format", "json"], capture_output=True,
+                                text=True, encoding="utf-8", timeout=12, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("The Devin CLI did not return its model catalog.") from None
+    if result.returncode:
+        raise ValueError(f"Devin could not list models (exit {result.returncode}).")
+    try:
+        source = json.loads(result.stdout)["families"]
+        families, fusion, labels, leads = [], [], {}, {}
+        for family in source:
+            if family["slug"] == "fusion":
+                fusion = family["variants"]
+                continue
+            variants = []
+            for model in family["variants"]:
+                uid, label = model["model_uid"], model["label"]
+                labels[uid] = label
+                leads[uid] = family["family_label"]
+                standard = _FAST_VARIANT.sub("", uid)
+                effort = _DEVIN_EFFORT.search(standard)
+                edition = _DEVIN_EFFORT.sub("", standard)
+                level = effort[1] if effort else ""
+                if not level:  # some default variants give their effort in the label only
+                    implicit = re.search(r" (Medium|High|Max)(?: 1M)?$", label)
+                    level = implicit[1].lower() if implicit else "default"
+                variants.append({"id": uid, "label": label, "edition": edition,
+                                 "effort": _DEVIN_EFFORT_WORDS.get(level, level),
+                                 "price": model.get("cost_summary") or model.get("cost_tier", ""),
+                                 "fast": uid != standard})
+            if variants:
+                families.append({"id": family["slug"], "label": family["family_label"], "variants": variants})
+        combinations = []
+        for model in fusion:
+            uid = model["model_uid"]
+            match = _FUSION_ID.fullmatch(uid)
+            if match is None:
+                raise ValueError("Unrecognized Fusion model identifier.")
+            lead, effort, fast, sidekick = match.groups()
+            standard = sidekick.removesuffix("-priority") if fast else sidekick
+            lead_label = leads.get(f"{lead}-{effort}") or model["label"].removeprefix("Fusion (").split(" + ", 1)[0]
+            if f"{lead}-{effort}" not in leads:
+                lead_label = re.sub(r" (?:Low|Medium|High|Extra High|Max)(?: Fast)?$", "", lead_label)
+            combinations.append({"id": uid, "lead": lead_label, "pair": f"{lead}/{standard}",
+                                 "effort": _DEVIN_EFFORT_WORDS.get(effort, effort),
+                                 "sidekick": labels.get(standard) or labels.get(sidekick) or sidekick,
+                                 "fast": bool(fast), "price": model.get("cost_summary") or model.get("cost_tier", "")})
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("The Devin CLI returned an unrecognized model catalog.") from None
+    return {"families": families, "fusion": combinations}
 
 
 def swarm_choices():
@@ -965,6 +1026,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
     loop = _Checks(cfg, supervisor) if checks else None
     spec_text = None  # `rh env spec`, read once, for the Codex cloud setup card
     host_seen = [0.0, None]  # when this machine was last read, and what it said
+    devin_seen = (0.0, None)
+    devin_lock = threading.Lock()
 
     def machine():
         if host_seen[1] is None or time.monotonic() - host_seen[0] > _HOST_TTL:
@@ -977,6 +1040,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             code, output = _call(cfg, ["env", "spec"])
             spec_text = output if code == 0 else ""
         return spec_text
+
+    def devin_catalog():
+        nonlocal devin_seen
+        with devin_lock:
+            if devin_seen[1] is None or time.monotonic() - devin_seen[0] > 300:
+                devin_seen = (time.monotonic(), _devin_catalog())
+            return devin_seen[1]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -1048,6 +1118,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             view.update({"can_add": True, "compose": draft or {}, "meta": meta, "settled": settled,
                          "background": cfg.get("appearance", {}).get("background"),
                          "tint": cfg.get("appearance", {}).get("tint"),
+                         "hidden_models": cfg.get("composer", {}).get("hidden_models", []),
                          "swarm": _swarm_view(cfg),
                          "cloud_ready": ready, "checks": loop.state() if loop else None, "seats": _seats(cfg),
                          "host": machine(), "pacing": {k: cfg["cloud"].get(k) for k in ("min_gap_s", "max_per_hour")},
@@ -1115,6 +1186,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 self.reply(403)
                 return
             parts = target.path.split("/")
+            if target.path == "/models/devin":
+                try:
+                    catalog, status = devin_catalog(), 200
+                except ValueError as error:
+                    catalog, status = {"error": str(error)}, 503
+                self.reply(status, json.dumps(catalog), content_type="application/json; charset=utf-8")
+                return
             if target.path == "/files":
                 # The picker behind "+": tracked files only, so nothing ignored or private to the machine is offered.
                 r = subprocess.run(["git", "-C", str(cfg["repo"]["path"]), "ls-files", "-z"], capture_output=True,
@@ -1259,6 +1337,33 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             path = urllib.parse.urlsplit(self.path).path
             if path not in _POSTS or (path == "/checks" and not loop):
                 self.reply(404)
+                return
+            if path == "/settings/models":
+                model, visible = _value(fields, "model"), _value(fields, "visible")
+                policy = contract.load_policy(config.REPO / "policy.toml")
+                routes = dashboard._model_routes(policy)
+                route = model.split("/", 1)[0]
+                choices = {f"{route}/{provider}/{selection}" for provider, _, models in routes.get(route, ())
+                           for selection in models}
+                if model not in choices or visible not in ("0", "1"):
+                    self.reply(400)
+                    return
+                with _CLI_LOCK:
+                    try:
+                        hidden = set(config.load(cfg["home"])["composer"]["hidden_models"])
+                        if visible == "1":
+                            hidden.discard(model)
+                        else:
+                            hidden.add(model)
+                        if choices <= hidden:
+                            self.reply(400, "Keep one visible model for this run location.")
+                            return
+                        saved = config.set_value("composer.hidden_models", json.dumps(sorted(hidden)), cfg["home"])
+                        cfg.setdefault("composer", {})["hidden_models"] = saved
+                    except (OSError, ValueError):
+                        self.reply(500)
+                        return
+                self.reply(204)
                 return
             if path == "/appearance":
                 chosen = {}

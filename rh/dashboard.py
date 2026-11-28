@@ -1708,20 +1708,21 @@ def _devin_tags(key):
     return ' data-group="SWE-2 · Free" data-group-tip="SWE-2 models use no quota"'
 
 
-def _model_picker(policy, kind, draft, only=False):
-    """The model and effort pickers for a route: every route's, with all but `kind` hidden (the New job composer), or
-    only `kind`'s (`only`, the reply box under a job)."""
-    draft = draft if isinstance(draft, dict) else {}
-    # Codex on this Mac follows the same dated policy as Codex cloud: its models, at standard speed.
-    # This Mac runs any provider's agent; each group is a provider, each model carries its mark.
+def _model_routes(policy):
     codex_models = list(policy.get("codex-cloud", {}).get("models", ()))
     providers = (("openai", "OpenAI", codex_models),
                  ("claude", "Anthropic", list(policy.get("claude-local", {}).get("models", ()))),
                  ("devin", "Cognition", sorted(policy.get("devin-local", {}).get("models", ()),
                                                key=lambda key: not key.startswith("fusion-"))))  # Fusion first, as Devin
-    routes = {"gpt-chat": [("openai", "", list(policy.get("gpt-chat", {}).get("models", ())))],
-              "codex-cloud": [("openai", "", codex_models)],
-              "local-agent": [p for p in providers if p[2]]}
+    return {"gpt-chat": [("openai", "", list(policy.get("gpt-chat", {}).get("models", ())))],
+            "codex-cloud": [("openai", "", codex_models)], "local-agent": [p for p in providers if p[2]]}
+
+
+def _model_picker(policy, kind, draft, only=False):
+    """The model and effort pickers for a route: every route's, with all but `kind` hidden (the New job composer), or
+    only `kind`'s (`only`, the reply box under a job)."""
+    draft = draft if isinstance(draft, dict) else {}
+    routes = _model_routes(policy)
     if only:  # the reply box under a job: only the route the job runs on
         routes = {kind: routes.get(kind, [])}
     # Reasoning effort, like Codex's: the levels a provider's CLI knows, of which the dated policy allows some.
@@ -1753,8 +1754,8 @@ def _model_picker(policy, kind, draft, only=False):
             # the effort that goes with the chosen model: the draft's if its provider allows it, else the highest
             pick_prov = next(prov for prov, _, keys in groups if pick in keys)
             allowed = effort_levels(route, pick_prov)[1]
-            if allowed:
-                effort = draft.get("effort") if draft.get("effort") in allowed else allowed[-1]
+            if any(effort_levels(route, prov)[1] for prov, _, _ in groups):
+                effort = draft.get("effort") if draft.get("effort") in allowed else allowed[-1] if allowed else ""
                 levels = "".join(f'<option value="{key}"{" selected" if effort == key else ""}>{word}</option>'
                                  for key, word in _EFFORTS)
                 effort_selects.append(f'<select class="effort-pick" name="effort" data-route="{route}" '
@@ -3466,6 +3467,7 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
         head, extra, style = "", "", STYLE
     live_marker = ' data-live-app' if live else ''
     build = f' data-build="{BUILD}"' if live else ''
+    hidden_models = f' data-hidden-models="{_text(json.dumps(view.get("hidden_models", [])))}"' if live else ''
     field = ('<canvas class="bg-field" aria-hidden="true"></canvas>'
              '<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="lg-lens" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#fff" result="box"/><feGaussianBlur in="box" stdDeviation="18" result="soft"/><feColorMatrix in="soft" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1" result="field"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 0 0  -1 0 1  0 0 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gx"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 -1 0  0 0 0  0 1 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gy"/><feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0.5  0 0 0 0 1" result="rx"/><feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="ry"/><feComposite in="rx" in2="ry" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter></svg>') if live else ''
     sidebar_toggle = field + (f'<button class="icon-btn sidebar-toggle" type="button" aria-label="Toggle sidebar" '
@@ -3476,7 +3478,8 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
             f'<title>{_text(title)}</title>\n'
             f'{head}<style>{style}</style>\n</head>\n<body data-now="{now:.3f}" data-open="{_text(page)}" '
             f'data-here="{_text("job:" + named if named else "")}" '
-            f'data-pace="{pace}" data-jobs="{1 if jobs else 0}" data-background="{preset}" data-tint="{tint}"{build}>\n'
+            f'data-pace="{pace}" data-jobs="{1 if jobs else 0}" data-background="{preset}" data-tint="{tint}"'
+            f'{build}{hidden_models}>\n'
             f'<div class="app">{sidebar_toggle}{side}<main class="pane" data-pane="{_text(page)}" '
             f'tabindex="-1">{pane}</main></div>\n'
             f'{extra}</body>\n</html>\n')

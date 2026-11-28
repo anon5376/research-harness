@@ -7,8 +7,12 @@
 (() => {
 // The composer's two pickers (model, effort): declared first, since the composer syncs them while the page starts.
 let modelPanel = null;
-const EFFORT_WORDS = {light: 'Light', medium: 'Medium', high: 'High', 'extra-high': 'Extra High', max: 'Max', ultra: 'Ultra'};
+const EFFORT_WORDS = {default: 'Default', none: 'None', minimal: 'Minimal', light: 'Light', medium: 'Medium', high: 'High', 'extra-high': 'Extra High', max: 'Max', ultra: 'Ultra', thinking: 'Thinking'};
 let effortPanel = null;
+const hiddenModels = new Set(JSON.parse(document.body.dataset.hiddenModels || '[]'));
+let devinCatalog;
+let devinModelData;
+const modelKey = o => [o.closest('select').dataset.route, o.dataset.prov || 'openai', o.value].join('/');
 'use strict';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -1266,11 +1270,6 @@ function placePop(at, room, w, h, gap) {
   const up = h > below && above > below;
   return { up, right: at.left + w > room.right && at.right - w >= room.left, max: Math.max(80, Math.floor(up ? above : below) - 8) };
 }
-// A composer's popover floats 8px clear of the composer's edge, below it when it fits, else above its trigger.
-function dropTop(trigger, h) {
-  const r = trigger.getBoundingClientRect(), box = (trigger.closest('.composer') || trigger).getBoundingClientRect();
-  return innerHeight - box.bottom - 16 >= h || r.top < h + 14 ? box.bottom + 8 : r.top - h - 8;
-}
 // </place>
 // Options and the /swarm popover open inside what shows of the page: over the button when the composer sits low, as
 // it does docked at the foot of the sea, and scrolling within themselves when even that side is short. (A phone's
@@ -1604,19 +1603,148 @@ document.addEventListener('toggle', e => {
 // Model picker, after T3 Code's: a provider rail, a search across every model, rows with the provider's mark and a
 // check on the chosen one. The hidden select keeps the value the form sends.
 const CHECK_SVG = '<svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+function visibleModels(options) {
+  const visible = options.filter(o => !hiddenModels.has(modelKey(o)));
+  return visible.length ? visible : options.slice(0, 1);
+}
+function readDevinCatalog() {
+  if (!devinCatalog) {
+    const token = new URL(location.href).searchParams.get('t') || '';
+    devinCatalog = fetch('/models/devin?t=' + encodeURIComponent(token))
+      .then(response => response.json())
+      .catch(() => ({error: 'The app could not load the Devin model catalog.'}))
+      .then(catalog => {
+        devinModelData = catalog;
+        for (const picker of $$('.effort-picker')) syncEffort(picker.closest('form'));
+        return catalog;
+      });
+  }
+  return devinCatalog;
+}
+function pickerButton(label, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.addEventListener('click', action);
+  return button;
+}
+function pickerField(label, control) {
+  const field = document.createElement('label');
+  const name = document.createElement('span');
+  name.textContent = label;
+  field.append(name, control);
+  return field;
+}
+function pickerSelect(values, active) {
+  const select = document.createElement('select');
+  setPickerOptions(select, values, active);
+  return select;
+}
+function setPickerOptions(select, values, active) {
+  select.replaceChildren(...values.map(([key, label]) => new Option(label, key, false, key === active)));
+}
+function fastSwitch(checked, disabled, change) {
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.setAttribute('role', 'switch');
+  input.checked = checked;
+  input.disabled = disabled;
+  if (change) input.addEventListener('change', () => change(input.checked));
+  const row = pickerField('Fast mode', input);
+  row.className = 'picker-fast';
+  return row;
+}
+function placePicker(panel, trigger) {
+  const r = trigger.getBoundingClientRect();
+  const box = trigger.closest('.composer')?.getBoundingClientRect() || r;
+  const at = {top: r.top, right: r.right, bottom: box.bottom, left: r.left};
+  const room = {top: 0, right: innerWidth, bottom: innerHeight, left: 0};
+  const {up, max} = placePop(at, room, panel.offsetWidth, panel.offsetHeight, 8);
+  panel.style.maxHeight = max + 'px';
+  const top = up ? r.top - panel.offsetHeight - 8 : box.bottom + 8;
+  panel.style.left = Math.max(8, Math.min(r.left - 4, innerWidth - panel.offsetWidth - 8)) + 'px';
+  panel.style.top = Math.max(8, top) + 'px';
+  panel.dataset.side = up ? 'above' : 'below';
+}
+function releasePicker(panel) {
+  if (calm.matches) { panel.remove(); return; }
+  panel.inert = true;
+  panel.setAttribute('aria-hidden', 'true');
+  panel.classList.add('picker-leaving');
+  setTimeout(() => panel.remove(), 140);
+}
+function defaultDevinVariant(variants, available) {
+  return variants.find(v => !v.fast && available(v)) || variants.find(available) ||
+    variants.find(v => !v.fast) || variants[0];
+}
+function fusionLabel(v) {
+  return `${v.lead} ${EFFORT_WORDS[v.effort]}${v.fast ? ' Fast' : ''} + ${v.sidekick}`;
+}
+function drawFusion(body, variants, preferred, available, putChoice) {
+  let current = variants.find(v => v.id === preferred) || defaultDevinVariant(variants, available);
+  const leadKey = v => v.pair.split('/')[0];
+  const leads = [...new Map(variants.map(v => [leadKey(v), v.lead]))];
+  const lead = pickerSelect(leads, leadKey(current));
+  const sidekick = pickerSelect([]);
+  const choice = document.createElement('div');
+  body.replaceChildren(pickerField('Lead', lead), pickerField('Sidekick', sidekick), choice);
+
+  function pickSidekick() {
+    const pair = variants.filter(v => v.pair === sidekick.value);
+    if (current.pair !== sidekick.value) {
+      current = pair.find(v => v.effort === current.effort && v.fast === current.fast && available(v))
+        || defaultDevinVariant(pair, available);
+    }
+    putChoice(current, choice);
+  }
+  function pickLead() {
+    const withLead = variants.filter(v => leadKey(v) === lead.value);
+    const preferredPair = lead.value + '/' + current.pair.split('/')[1];
+    const pairs = [...new Map(withLead.map(v => [v.pair, v.sidekick]))];
+    const pick = pairs.some(([key]) => key === preferredPair) ? preferredPair : defaultDevinVariant(withLead, available).pair;
+    setPickerOptions(sidekick, pairs, pick);
+    pickSidekick();
+  }
+  lead.addEventListener('change', pickLead);
+  sidekick.addEventListener('change', pickSidekick);
+  pickLead();
+}
+function drawDevinFamily(body, {variants}, preferred, available, putChoice) {
+  let current = variants.find(v => v.id === preferred) || defaultDevinVariant(variants, available);
+  const editions = [...new Set(variants.map(v => v.edition))];
+  const choice = document.createElement('div');
+  body.replaceChildren(choice);
+  if (editions.length > 1) {
+    const edition = pickerSelect(editions.map(key => [key, key.endsWith('-1m') ? '1M context' : 'Standard context']), current.edition);
+    edition.addEventListener('change', () => {
+      const rows = variants.filter(v => v.edition === edition.value);
+      current = defaultDevinVariant(rows, available);
+      putChoice(current, choice);
+    });
+    body.prepend(pickerField('Context', edition));
+  }
+  putChoice(current, choice);
+}
 function liveModelSelect(picker) { return $$('select[name="model"]', picker).find(s => !s.disabled) || null; }
 function syncModel(picker) {
   const select = liveModelSelect(picker), name = $('.mp-name', picker), trigger = $('.mp-trigger', picker);
   if (trigger) trigger.hidden = !select;
-  if (select && name) name.textContent = (select.selectedOptions[0] || select.options[0] || {textContent: ''}).textContent.trim();
+  if (!select || !name) return;
+  const options = visibleModels([...select.options]);
+  if (options.length && !options.includes(select.selectedOptions[0])) select.value = options[0].value;
+  const next = select.selectedOptions[0]?.textContent.trim() || '';
+  if (name.textContent !== next) {
+    name.textContent = next;
+    play(name, 'picker-value-in', 180);
+  }
 }
 function closeModels(refocus) {
   if (!modelPanel) return;
   const {panel, trigger} = modelPanel;
   modelPanel = null;
-  panel.remove();
   trigger.setAttribute('aria-expanded', 'false');
   if (refocus && trigger.isConnected) trigger.focus({preventScroll: true});
+  releasePicker(panel);
 }
 function markFor(picker, name) {
   const tpl = $('.mp-marks', picker);
@@ -1624,7 +1752,8 @@ function markFor(picker, name) {
   return mark ? mark.cloneNode(true) : document.createElement('span');
 }
 function openModels(trigger) {
-  const picker = trigger.closest('.model-picker');
+  const picker = $('.model-picker', trigger.form);
+  if (!picker) return;
   const select = liveModelSelect(picker);
   if (!select) return;
   closeModels(false);
@@ -1639,6 +1768,8 @@ function openModels(trigger) {
   }
   let prov = (select.selectedOptions[0] || options[0]).dataset.prov || groups[0].prov;
   let highlight = 0;
+  let view = '';
+  let catalogRequested = false;
 
   const panel = document.createElement('div');
   panel.className = 'mp-pop';
@@ -1649,7 +1780,6 @@ function openModels(trigger) {
   rail.setAttribute('role', 'toolbar');
   rail.setAttribute('aria-orientation', 'vertical');
   rail.setAttribute('aria-label', 'Providers');
-  rail.hidden = groups.length < 2;
   const bar = document.createElement('span');
   bar.className = 'mp-bar';
   rail.append(bar);
@@ -1661,7 +1791,7 @@ function openModels(trigger) {
     b.title = g.label;
     b.setAttribute('aria-label', g.label);
     b.append(markFor(picker, g.prov === 'devin' ? 'cognition' : g.prov));
-    b.addEventListener('click', () => { prov = g.prov; query.value = ''; highlight = 0; render(); query.focus(); });
+    b.addEventListener('click', () => { prov = g.prov; query.value = ''; showList(); });
     rail.append(b);
   }
   const main = document.createElement('div');
@@ -1677,15 +1807,44 @@ function openModels(trigger) {
   list.className = 'mp-list';
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-label', 'Models');
-  main.append(query, list);
+  const actions = document.createElement('div');
+  actions.className = 'mp-actions';
+  const visibility = pickerButton('Customize visible models', () => {
+    view = view === 'visibility' ? '' : 'visibility';
+    highlight = 0;
+    render();
+    query.focus({preventScroll: true});
+  });
+  actions.append(visibility);
+  const config = document.createElement('div');
+  config.className = 'mp-config';
+  config.hidden = true;
+  main.append(query, list, actions, config);
   panel.append(rail, main);
 
   function shown() {
     const term = query.value.trim().toLowerCase();
-    return term ? options.filter(o => o.textContent.toLowerCase().includes(term))
-                : options.filter(o => (o.dataset.prov || 'openai') === prov);
+    const pool = view === 'visibility' ? options : visibleModels(options);
+    const rows = term ? pool.filter(o => (o.dataset.row || o.textContent).toLowerCase().includes(term))
+                      : pool.filter(o => (o.dataset.prov || 'openai') === prov);
+    if (prov !== 'devin' || view || !devinModelData?.families) return rows;
+    const matches = (text, id) => text.toLowerCase().includes(term) || id.toLowerCase().includes(term);
+    const fusion = devinModelData.fusion;
+    const match = term && fusion.find(v => matches(fusionLabel(v), v.id));
+    const catalogRows = [];
+    function catalogRow(title, preferred, family) {
+      catalogRows.push({catalog: true, family, preferred, textContent: title,
+                        dataset: {prov: 'devin', group: 'Devin catalog', row: title}});
+    }
+    if (fusion.length && (match || 'fusion'.includes(term))) catalogRow('Configure Fusion', match?.id);
+    for (const family of devinModelData.families) {
+      const variant = term && family.variants.find(v => matches(v.label, v.id));
+      if (variant || matches(family.label, family.id)) catalogRow(family.label, variant?.id, family);
+    }
+    return [...rows, ...catalogRows];
   }
   function choose(o) {
+    if (o.catalog) { showCatalog(o); return; }
     select.value = o.value;
     select.dispatchEvent(new Event('change', {bubbles: true}));
     syncModel(picker);
@@ -1693,10 +1852,16 @@ function openModels(trigger) {
   }
   function render() {
     const rows = shown();
+    rail.hidden = groups.length < 2;
+    list.setAttribute('role', view === 'visibility' ? 'group' : 'listbox');
+    visibility.textContent = view === 'visibility' ? 'Done' : 'Customize visible models';
     highlight = Math.max(0, Math.min(highlight, rows.length - 1));
     // Devin's own chooser: its models in sections (Fusion first, with what Fusion is), each tagged with its cost,
     // and the one in use marked Current.
-    query.placeholder = prov === 'devin' ? 'Search all models' : 'Search models…';
+    if (prov === 'devin' && !view && !devinModelData && !catalogRequested && modelPanel?.panel === panel) {
+      catalogRequested = true;
+      readDevinCatalog().then(() => { if (modelPanel?.panel === panel && !view) render(); });
+    }
     let section = null;
     const items = [];
     rows.forEach((o, i) => {
@@ -1708,14 +1873,20 @@ function openModels(trigger) {
         if (o.dataset.groupTip) head.title = o.dataset.groupTip;
         items.push(head);
       }
-      items.push(rowFor(o, i));
+      items.push(view === 'visibility' ? visibilityRow(o) : rowFor(o, i));
     });
     list.replaceChildren(...items);
     if (!rows.length) {
       const empty = document.createElement('p');
       empty.className = 'mp-empty';
-      empty.textContent = 'No models match';
+      empty.textContent = query.value.trim() ? 'No models match' : 'No visible models for this provider';
       list.append(empty);
+    }
+    if (prov === 'devin' && !view && (!devinModelData || devinModelData.error)) {
+      const status = document.createElement('p');
+      status.className = 'mp-empty';
+      status.textContent = devinModelData?.error || 'Loading Devin catalog…';
+      list.append(status);
     }
     const searching = query.value.trim() !== '';
     for (const b of $$('button', rail)) b.setAttribute('aria-pressed', String(!searching && b.dataset.prov === prov));
@@ -1723,13 +1894,44 @@ function openModels(trigger) {
     bar.hidden = !on;
     if (on) bar.style.top = (on.offsetTop + on.offsetHeight / 2 - 10) + 'px';
   }
+  function visibilityRow(option) {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    const key = modelKey(option);
+    input.checked = !hiddenModels.has(key);
+    const row = pickerField(option.dataset.row || option.textContent.trim(), input);
+    row.className = 'mp-visibility-row';
+    input.addEventListener('change', async () => {
+      const visible = input.checked;
+      input.disabled = true;
+      const t = new URLSearchParams(location.search).get('t') || '';
+      try {
+        const body = new URLSearchParams({t, model: key, visible: visible ? '1' : '0'});
+        const response = await fetch('/settings/models', {method: 'POST', body});
+        if (!response.ok) throw new Error(response.status === 400 ? (await response.text()) : '');
+        if (visible) hiddenModels.delete(key);
+        else hiddenModels.add(key);
+        for (const p of $$('.model-picker')) {
+          syncModel(p);
+          syncEffort(p.closest('form'));
+        }
+        if (modelPanel?.panel === panel && !view) render();
+      } catch (error) {
+        input.checked = !visible;
+        toast(error.message || 'Could not save model visibility.', false, '');
+      } finally {
+        input.disabled = false;
+      }
+    });
+    return row;
+  }
   function rowFor(o, i) {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'mp-row' + (i === highlight ? ' hi' : '');
       row.dataset.prov = o.dataset.prov || 'openai';
       row.setAttribute('role', 'option');
-      row.setAttribute('aria-selected', String(o.selected));
+      row.setAttribute('aria-selected', String(!!o.selected));
       const name = document.createElement('span');
       name.className = 'mp-n';
       name.textContent = o.dataset.row || o.textContent.trim();
@@ -1744,10 +1946,61 @@ function openModels(trigger) {
       });
       return row;
   }
-  query.addEventListener('input', () => { highlight = 0; render(); });
+  function showList() {
+    view = '';
+    list.hidden = actions.hidden = false;
+    config.hidden = true;
+    highlight = 0;
+    render();
+    query.focus({preventScroll: true});
+  }
+  function showCatalog(entry) {
+    view = 'catalog';
+    list.hidden = actions.hidden = true;
+    config.hidden = false;
+    const back = pickerButton('Back to models', showList);
+    back.className = 'mp-back';
+    const title = document.createElement('h3');
+    title.textContent = entry.textContent;
+    const body = document.createElement('div');
+    body.className = 'mp-config-fields';
+    config.replaceChildren(back, title, body);
+    back.focus({preventScroll: true});
+    const preferred = entry.preferred || (select.selectedOptions[0]?.dataset.prov === 'devin' ? select.value : '');
+    const enabled = new Map(visibleModels(options).filter(o => o.dataset.prov === 'devin').map(o => [o.value, o]));
+    const available = variant => enabled.has(variant.id);
+    const chooseVariant = (variant, choice) => {
+      const current = enabled.get(variant.id);
+      const policyAllows = options.some(o => o.dataset.prov === 'devin' && o.value === variant.id);
+      const name = document.createElement('p');
+      name.className = 'mp-variant';
+      name.textContent = variant.label || fusionLabel(variant);
+      name.title = variant.id;
+      const price = document.createElement('p');
+      price.className = 'mp-price';
+      price.textContent = variant.price;
+      price.hidden = !variant.price;
+      const state = document.createElement('p');
+      state.className = 'mp-price';
+      state.textContent = policyAllows ? (current ? '' : 'Hidden in the composer model preferences.')
+                                       : 'Unavailable under the current model policy.';
+      state.hidden = !state.textContent;
+      const use = pickerButton('Use model', () => choose(current));
+      use.className = 'mp-use';
+      use.disabled = !current;
+      choice.replaceChildren(name, price, state, use);
+    };
+    if (entry.family) drawDevinFamily(body, entry.family, preferred, available, chooseVariant);
+    else drawFusion(body, devinModelData.fusion, preferred, available, chooseVariant);
+  }
+  query.addEventListener('input', () => {
+    if (view === 'catalog') showList();
+    else { highlight = 0; render(); }
+  });
   panel.addEventListener('keydown', e => {
     const rows = shown();
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModels(true); }
+    else if (view) return;
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       highlight = (highlight + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % Math.max(rows.length, 1);
@@ -1769,19 +2022,23 @@ function openModels(trigger) {
   document.body.append(panel);
   const own = prov;
   let tallest = 0;
-  for (const g of groups) { prov = g.prov; render(); tallest = Math.max(tallest, list.scrollHeight); }
+  for (const g of groups) {
+    prov = g.prov;
+    render();
+    tallest = Math.max(tallest, list.scrollHeight + actions.offsetHeight);
+  }
   prov = own;
-  panel.style.height = Math.min(346, query.offsetHeight + tallest + 2) + 'px';
+  panel.style.height = (options.some(o => o.dataset.prov === 'devin') ? 346
+    : Math.min(346, query.offsetHeight + tallest + 2)) + 'px';
   panel.style.visibility = '';
-  const r = trigger.getBoundingClientRect(), h = panel.offsetHeight, w = panel.offsetWidth;
-  panel.style.left = Math.max(8, Math.min(r.left - 4, innerWidth - w - 8)) + 'px';
-  panel.style.top = dropTop(trigger, h) + 'px';
+  placePicker(panel, trigger);
   trigger.setAttribute('aria-expanded', 'true');
   modelPanel = {panel, trigger};
   render();
   query.focus({preventScroll: true});
 }
 document.addEventListener('click', e => {
+  if (e.target.closest?.('.ef-trigger')) return;
   const trigger = e.target.closest && e.target.closest('.mp-trigger');
   if (trigger) {
     const same = modelPanel && modelPanel.trigger === trigger;
@@ -1799,45 +2056,109 @@ document.addEventListener('rh:page', () => {
 });
 for (const picker of $$('.model-picker')) syncModel(picker);
 
-// Reasoning effort, after Codex's power slider: one stop per level the chosen model's CLI knows; the stops the dated
-// policy does not allow stay visible but cannot be chosen. The hidden select keeps the value the form sends.
+// Devin's launch ID includes the effort and speed. Resolve only an exact variant of the current model or pair.
+function devinEffortOptions(catalog, id, enabled) {
+  const fusion = catalog?.fusion || [];
+  let current = fusion.find(v => v.id === id);
+  let related;
+  if (current) {
+    related = fusion.filter(v => v.pair === current.pair);
+  } else {
+    const family = catalog?.families?.find(f => f.variants.some(v => v.id === id));
+    current = family?.variants.find(v => v.id === id);
+    if (!current) return null;
+    related = family.variants.filter(v => v.edition === current.edition);
+  }
+  const levels = Object.keys(EFFORT_WORDS).filter(level => related.some(v => v.effort === level));
+  function exact(level, fast) {
+    const matches = related.filter(v => v.effort === level && v.fast === fast);
+    return matches.length === 1 && enabled.has(matches[0].id) ? matches[0].id : '';
+  }
+  const models = {};
+  for (const level of levels) {
+    const model = exact(level, current.fast);
+    if (model) models[level] = model;
+  }
+  return {levels, models, value: current.effort, fast: current.fast, fastModel: exact(current.effort, !current.fast)};
+}
+
+// Show every available effort stop and allow selection only where the dated policy permits it.
 function effortState(form) {
   const select = $$('select[name="effort"]', form).find(s => !s.hidden) || null;
   const model = $$('select[name="model"]', form).find(s => !s.disabled);
   const option = model && model.selectedOptions[0];
   const words = key => (option && option.dataset[key] ? option.dataset[key].split(' ') : []);
-  return {select, levels: words('levels'), allowed: words('efforts'), option};
+  if (option?.dataset.prov === 'devin') {
+    const enabled = new Set(visibleModels([...model.options]).filter(o => o.dataset.prov === 'devin').map(o => o.value));
+    const devin = devinEffortOptions(devinModelData, model.value, enabled);
+    return {select, model, option, devin, levels: devin?.levels || [], allowed: Object.keys(devin?.models || {}),
+            value: devin?.value || ''};
+  }
+  return {select, model, option, levels: words('levels'), allowed: words('efforts'), value: select?.value};
 }
 function syncEffort(form) {
   const picker = $('.effort-picker', form);
   if (!picker) return;
-  const {select, allowed} = effortState(form);
+  const {select, allowed, option, value} = effortState(form);
   const trigger = $('.ef-trigger', picker);
+  const devin = option?.dataset.prov === 'devin';
   const off = !select || !allowed.length;
-  if (select) select.disabled = off;
-  if (trigger) trigger.hidden = off;
-  if (off) { if (effortPanel && effortPanel.form === form) closeEffort(false); return; }
-  if (!allowed.includes(select.value)) select.value = allowed[allowed.length - 1];
-  $('.ef-name', picker).textContent = EFFORT_WORDS[select.value] || select.value;
+  if (select) select.disabled = off || devin;
+  if (trigger) trigger.hidden = off && !devin;
+  if (off && !devin && effortPanel?.form === form) closeEffort(false);
+  if (devin && !devinCatalog) readDevinCatalog();
+  if (!devin && !off && !allowed.includes(select.value)) select.value = allowed[allowed.length - 1];
+  const name = $('.ef-name', picker);
+  const label = devin ? EFFORT_WORDS[value] || 'Effort' : off ? '' : EFFORT_WORDS[select.value] || select.value;
+  if (name.textContent !== label) {
+    name.textContent = label;
+    play(name, 'picker-value-in', 180);
+  }
 }
 function closeEffort(refocus) {
   if (!effortPanel) return;
   const {panel, trigger} = effortPanel;
   effortPanel = null;
-  panel.remove();
   trigger.setAttribute('aria-expanded', 'false');
   if (refocus && trigger.isConnected) trigger.focus({preventScroll: true});
+  releasePicker(panel);
 }
-function openEffort(trigger) {
+async function openEffort(trigger) {
   const form = trigger.form || trigger.closest('form');
-  const {select, levels, allowed, option} = effortState(form);
-  if (!select || !allowed.length) return;
+  let state = effortState(form);
+  const isDevin = state.option?.dataset.prov === 'devin';
+  if (!isDevin && (!state.select || !state.allowed.length)) return;
   closeModels(false);
   closeEffort(false);
   const panel = document.createElement('div');
   panel.className = 'ef-pop';
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-label', 'Reasoning effort');
+  panel.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeEffort(true); }
+  });
+  document.body.append(panel);
+  trigger.setAttribute('aria-expanded', 'true');
+  effortPanel = {panel, trigger, form};
+  if (isDevin && !devinModelData) {
+    panel.textContent = 'Loading Devin efforts…';
+    panel.tabIndex = -1;
+    placePicker(panel, trigger);
+    panel.focus({preventScroll: true});
+    await readDevinCatalog();
+    if (effortPanel?.panel !== panel) return;
+    panel.replaceChildren();
+    panel.style.maxHeight = '';
+    state = effortState(form);
+  }
+  const {levels, option} = state;
+  if (!levels.length) {
+    panel.textContent = devinModelData?.error || 'This model has no adjustable effort in the Devin catalog.';
+    panel.tabIndex = -1;
+    placePicker(panel, trigger);
+    panel.focus({preventScroll: true});
+    return;
+  }
   const head = document.createElement('div');
   head.className = 'ef-head';
   const title = document.createElement('span');
@@ -1855,14 +2176,12 @@ function openEffort(trigger) {
   slider.setAttribute('aria-valuemax', String(levels.length - 1));
   const track = document.createElement('div');
   track.className = 'ef-track';
-  track.dataset.locked = String(allowed.length === 1);
   const range = document.createElement('div');
   range.className = 'ef-range';
   track.append(range);
-  const ticks = levels.map(key => {
+  const ticks = levels.map(() => {
     const t = document.createElement('span');
-    t.className = 'ef-tick' + (allowed.includes(key) ? '' : ' locked');
-    t.title = EFFORT_WORDS[key] + (allowed.includes(key) ? '' : ' (not in the policy)');
+    t.className = 'ef-tick';
     track.append(t);
     return t;
   });
@@ -1878,41 +2197,91 @@ function openEffort(trigger) {
   const note = document.createElement('p');
   note.className = 'ef-note';
   panel.append(head, slider, ends, note);
+  const fast = isDevin || option.dataset.prov === 'openai'
+    ? fastSwitch(false, true, () => applyModel(state.devin?.fastModel)) : null;
+  const toggle = fast && $('input', fast);
+  if (fast) panel.append(fast);
 
-  const at = i => 12 + i * (slider.clientWidth - 24) / Math.max(levels.length - 1, 1);
-  function paint() {
-    const i = Math.max(0, levels.indexOf(select.value));
-    value.textContent = EFFORT_WORDS[select.value];
-    slider.dataset.level = select.value;
+  const at = i => levels.length === 1 ? slider.clientWidth / 2 : 14 + i * (slider.clientWidth - 28) / (levels.length - 1);
+  let pulse;
+  function paint(animate = false) {
+    const {value: level, allowed, devin} = state;
+    const i = Math.max(0, levels.indexOf(level));
+    const label = EFFORT_WORDS[level];
+    value.textContent = label;
+    slider.dataset.level = level;
+    const charge = {medium: .36, high: .55, 'extra-high': .7, max: .85, ultra: 1}[level] || .18;
+    slider.style.setProperty('--ef-charge', charge);
     slider.setAttribute('aria-valuenow', String(i));
-    slider.setAttribute('aria-valuetext', EFFORT_WORDS[select.value]);
+    slider.setAttribute('aria-valuetext', label);
+    slider.setAttribute('aria-disabled', String(allowed.length < 2));
+    track.dataset.locked = String(allowed.length < 2);
     thumb.style.left = at(i) + 'px';
-    range.style.width = (at(i) + 12) + 'px';
-    ticks.forEach((t, n) => { t.style.left = at(n) + 'px'; t.classList.toggle('on', n <= i); });
-    const provider = option.closest('optgroup') ? option.closest('optgroup').label : 'this model';
-    note.textContent = allowed.length < levels.length
+    range.style.width = at(i) + 'px';
+    ticks.forEach((t, n) => {
+      const enabled = allowed.includes(levels[n]);
+      t.style.left = at(n) + 'px';
+      t.classList.toggle('on', n <= i);
+      t.classList.toggle('current', n === i);
+      t.classList.toggle('locked', !enabled);
+      t.title = EFFORT_WORDS[levels[n]] + (enabled ? '' : ' (unavailable)');
+    });
+    const provider = option.closest('optgroup')?.label || 'this model';
+    note.textContent = isDevin && allowed.length < levels.length
+      ? 'Other efforts are unavailable for this model at the selected speed.'
+      : allowed.length < levels.length
       ? `The policy allows ${allowed.map(k => EFFORT_WORDS[k]).join(', ')} for ${provider}.`
-      : (select.value === 'max' || select.value === 'ultra') ? 'Uses your limits faster.' : '';
+      : '';
+    if (toggle) {
+      toggle.checked = devin?.fast || false;
+      toggle.disabled = !devin?.fastModel;
+      fast.title = isDevin ? (toggle.disabled ? 'No other allowed speed at this effort.' : '')
+        : 'The current model policy allows standard speed.';
+    }
+    if (animate && !calm.matches) {
+      pulse?.remove();
+      const flare = document.createElement('span');
+      flare.className = 'ef-pulse';
+      flare.style.left = at(i) + 'px';
+      flare.setAttribute('aria-hidden', 'true');
+      flare.addEventListener('animationend', () => flare.remove(), {once: true});
+      slider.append(flare);
+      pulse = flare;
+    }
+  }
+  function applyModel(id, animate = false) {
+    if (id) {
+      state.model.value = id;
+      state.model.dispatchEvent(new Event('change', {bubbles: true}));
+      state = effortState(form);
+    }
+    paint(animate);
   }
   function choose(key) {
-    if (!allowed.includes(key) || key === select.value) return;
-    select.value = key;
-    select.dispatchEvent(new Event('change', {bubbles: true}));
-    $('.ef-name', form).textContent = EFFORT_WORDS[key];
-    paint();
+    if (!state.allowed.includes(key) || key === state.value) return;
+    if (isDevin) {
+      applyModel(state.devin.models[key], true);
+      return;
+    }
+    state.select.value = key;
+    state.select.dispatchEvent(new Event('change', {bubbles: true}));
+    state = effortState(form);
+    syncEffort(form);
+    paint(true);
   }
   function nearest(x) {
     const r = slider.getBoundingClientRect();
     let best = null, gap = Infinity;
     levels.forEach((key, n) => {
       const d = Math.abs(r.left + at(n) - x);
-      if (allowed.includes(key) && d < gap) { gap = d; best = key; }
+      if (state.allowed.includes(key) && d < gap) { gap = d; best = key; }
     });
     return best;
   }
   slider.addEventListener('pointerdown', e => {
     e.preventDefault();
     slider.focus({preventScroll: true});
+    if (state.allowed.length < 2) return;
     slider.setPointerCapture(e.pointerId);
     slider.classList.add('dragging');
     choose(nearest(e.clientX));
@@ -1920,36 +2289,30 @@ function openEffort(trigger) {
     const stop = () => {
       slider.classList.remove('dragging');
       slider.removeEventListener('pointermove', move);
-      slider.removeEventListener('pointerup', stop);
-      slider.removeEventListener('pointercancel', stop);
     };
     slider.addEventListener('pointermove', move);
-    slider.addEventListener('pointerup', stop);
-    slider.addEventListener('pointercancel', stop);
+    slider.addEventListener('lostpointercapture', stop, {once: true});
   });
-  panel.addEventListener('keydown', e => {
-    const i = allowed.indexOf(select.value);
-    if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); closeEffort(true); }
+  slider.addEventListener('keydown', e => {
+    const {allowed} = state;
+    const i = allowed.indexOf(state.value);
+    if (e.key === 'Enter') { e.preventDefault(); closeEffort(true); }
     else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); choose(allowed[Math.min(i + 1, allowed.length - 1)]); }
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); choose(allowed[Math.max(i - 1, 0)]); }
     else if (e.key === 'Home') { e.preventDefault(); choose(allowed[0]); }
     else if (e.key === 'End') { e.preventDefault(); choose(allowed[allowed.length - 1]); }
   });
 
-  document.body.append(panel);
-  const r = trigger.getBoundingClientRect(), h = panel.offsetHeight, w = panel.offsetWidth;
-  panel.style.left = Math.max(8, Math.min(r.left - 4, innerWidth - w - 8)) + 'px';
-  panel.style.top = dropTop(trigger, h) + 'px';
-  trigger.setAttribute('aria-expanded', 'true');
-  effortPanel = {panel, trigger, form};
+  placePicker(panel, trigger);
   paint();
   slider.focus({preventScroll: true});
 }
 document.addEventListener('click', e => {
   const trigger = e.target.closest && e.target.closest('.ef-trigger');
   if (trigger) {
-    const same = effortPanel && effortPanel.trigger === trigger;
+    const same = effortPanel?.trigger === trigger;
     closeEffort(false);
+    closeModels(false);
     if (!same) openEffort(trigger);
     return;
   }

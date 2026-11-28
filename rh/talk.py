@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import json
 import os
+import queue
 from pathlib import Path
 import re
 import shutil
@@ -28,13 +29,17 @@ API_PATH = "/talk/api"
 CONVERSATIONS = API_PATH + "/conversations"
 KEYS = API_PATH + "/keys"
 POSTS = (CONVERSATIONS, KEYS)
-ACTION = re.compile(CONVERSATIONS + r"/([0-9a-f]{32})/(send|cancel|rename|delete|job)")
+ACTION = re.compile(CONVERSATIONS + r"/([0-9a-f]{32})/(send|cancel|rename|delete|job|system)")
 ID = re.compile(r"[0-9a-f]{32}")
 FILE = re.compile(r"[0-9a-f]{32}\.(png|jpg|webp|gif)")
 MAX_IMAGE = 10 * 1024 * 1024
 MAX_REPLY = 4 * 1024 * 1024
+MAX_SYSTEM = 64 * 1024
 CLI_MODELS = {"claude": ("Claude", "claude-local"), "codex": ("Codex", "codex-cloud"),
-              "devin": ("Devin", "devin-local"), "agy": ("Antigravity", None)}
+              "devin": ("Devin", "devin-local"), "agy": ("Antigravity", None), "pi": ("Pi", None)}
+# Providers whose running turn takes new messages: they steer the reply. Others queue them for the next turn.
+STEER = frozenset({"pi"})
+PI_DEFAULT_SYSTEM = "You are a helpful research assistant. Answer the user's last message."
 AGY_MODELS = ("default", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-medium",
               "gemini-4-argon-medium", "gemini-4-hydrogen-medium")
 API_MODELS = {"anthropic": ("Anthropic", ()), "openai": ("OpenAI", ("gpt-5.6-terra",)),
@@ -112,6 +117,9 @@ class Talk:
         self.root = self.home / "talk"
         self.lock = threading.RLock()
         self.turns = {}
+        self.routes = {}  # cid -> (provider, model) of the running turn
+        self.inbox = {}  # cid -> [(row id, text, images)] waiting to steer a running turn; None once it closes
+        self._pi_catalog = (0.0, ())
 
     @contextlib.contextmanager
     def ledger(self):
@@ -164,17 +172,42 @@ class Talk:
         keys = self._keys()
         providers = []
         for provider, (label, table) in CLI_MODELS.items():
-            names = policy.get(table, {}).get("models", AGY_MODELS if provider == "agy" else ())
-            providers.append({"id": provider, "label": label, "kind": "cli",
+            if provider == "pi":
+                names = self._pi_models()
+            else:
+                names = policy.get(table, {}).get("models", AGY_MODELS if provider == "agy" else ())
+            providers.append({"id": provider, "label": label, "kind": "cli", "steer": provider in STEER,
                               # Only macOS's sandbox keeps a CLI turn away from keys.json and the repo.
                               "available": sys.platform == "darwin" and shutil.which(provider) is not None,
                               "models": self._models(names, hidden, provider)})
         for provider, (label, names) in API_MODELS.items():
             catalog = policy.get("claude-local", {}).get("models", []) if provider == "anthropic" else names
             has_key = bool(keys.get(provider))
-            providers.append({"id": provider, "label": label, "kind": "api", "available": has_key,
+            providers.append({"id": provider, "label": label, "kind": "api", "steer": False, "available": has_key,
                               "has_key": has_key, "models": self._models(catalog, hidden, provider)})
         return providers
+
+    def _pi_models(self):
+        """Pi's own catalog (`pi --list-models`), read at most every ten minutes; "default" is Pi's chosen model."""
+        when, names = self._pi_catalog
+        binary = shutil.which("pi")
+        if binary is None:
+            return ("default",)
+        if time.monotonic() - when < 600 and names:
+            return names
+        try:
+            listing = subprocess.run([binary, "--offline", "--list-models"], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL,
+                                     cwd=tempfile.gettempdir()).stdout
+        except (OSError, subprocess.SubprocessError):
+            listing = ""
+        found = ["default"]
+        for line in listing.splitlines()[1:]:
+            cells = line.split()
+            if len(cells) >= 2 and re.fullmatch(r"[\w.~:@+/-]+", cells[0] + "/" + cells[1]):
+                found.append(f"{cells[0]}/{cells[1]}")
+        self._pi_catalog = (time.monotonic(), tuple(found))
+        return self._pi_catalog[1]
 
     @staticmethod
     def _models(names, hidden, provider):
@@ -225,7 +258,7 @@ class Talk:
                 message.pop("html", None)  # only the renderer below writes html; stored data never does
                 if message["role"] == "assistant":
                     message["html"] = markdown.render(message["text"])
-            result = {key: row[key] for key in ("id", "title", "provider", "model")}
+            result = {key: row[key] for key in ("id", "title", "provider", "model", "system")}
             return {**result, "busy": cid in self.turns, "messages": messages,
                     **({"error": row["error"]} if row["error"] else {})}
 
@@ -265,23 +298,44 @@ class Talk:
             raise TalkError("image not found", 404)
         return data, mime
 
+    @staticmethod
+    def _system(fields):
+        value = fields.get("system")
+        if value is None:
+            return None
+        if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_SYSTEM or "\0" in value:
+            raise TalkError("the system prompt must be text of at most 64 KiB")
+        return value.strip()
+
+    def set_system(self, cid, fields):
+        system = self._system(fields)
+        if system is None:
+            raise TalkError("system is required")
+        with self.ledger() as ledger, ledger._tx():
+            self._row(ledger, cid)
+            ledger.db.execute("UPDATE conversations SET system=? WHERE id=?", (system, cid))
+
     def send(self, cid, fields):
         provider, model = _string(fields, "provider"), _string(fields, "model")
         text = _string(fields, "text").strip()
+        system = self._system(fields)
         with self.lock, self.ledger() as ledger:
             self._row(ledger, cid)
-            if cid in self.turns:
-                raise TalkError("a turn is already running", 409)
+            busy = cid in self.turns
+            if busy:
+                provider, model = self.routes[cid]
             route = next((route for route in self.providers() if route["id"] == provider), None)
-            if route is None or not route["available"]:
-                raise TalkError("provider unavailable", 409)
-            if not any(choice["id"] == model for choice in route["models"]):
-                raise TalkError("model is unavailable for this provider")
+            if not busy:
+                if route is None or not route["available"]:
+                    raise TalkError("provider unavailable", 409)
+                if not any(choice["id"] == model for choice in route["models"]):
+                    raise TalkError("model is unavailable for this provider")
             images = _attachments(fields)
             if not text and not images:
                 raise TalkError("enter a message or add an image")
-            binary = shutil.which(provider) if provider in CLI_MODELS else None
-            key = self._keys().get(provider)
+            # A message sent during a turn steers it when the running provider takes input mid-turn and its turn is
+            # still listening; otherwise it waits and runs as the next turn once this one ends.
+            steer = busy and provider in STEER and self.inbox.get(cid) is not None
             folder = self.root / cid
             files = []
             try:
@@ -294,22 +348,71 @@ class Talk:
                         with os.fdopen(fd, "wb") as image:
                             files.append(name)
                             image.write(data)
-                    self._append(ledger, cid, "user", text, images=files)
-                    ledger.db.execute("UPDATE conversations SET provider=?, model=?, error='' WHERE id=?",
-                                      (provider, model, cid))
-                    messages = self._messages(ledger, cid)
+                    extra = {"delivery": "steering" if steer else "queued"} if busy else {}
+                    self._append(ledger, cid, "user", text, images=files, **extra)
+                    row = ledger.db.execute("SELECT max(id) FROM messages WHERE conversation=?", (cid,)).fetchone()[0]
+                    if system is not None:
+                        ledger.db.execute("UPDATE conversations SET system=? WHERE id=?", (system, cid))
+                    if not busy:
+                        ledger.db.execute("UPDATE conversations SET provider=?, model=?, error='' WHERE id=?",
+                                          (provider, model, cid))
             except Exception:
                 for name in files:
                     (folder / name).unlink(missing_ok=True)
                 raise
-            cancelled = self.turns[cid] = threading.Event()
-            worker = threading.Thread(target=self._turn, args=(cid, provider, model, binary, key, messages, cancelled),
-                                      daemon=True)
-            try:
-                worker.start()
-            except RuntimeError:
-                del self.turns[cid]
-                raise TalkError("could not start the chat turn", 503) from None
+            if steer:
+                self.inbox[cid].append((row, text, files))
+            elif not busy:
+                self._start(ledger, cid, provider, model)
+
+    def _start(self, ledger, cid, provider, model):
+        """Run one turn on a worker thread. The caller holds self.lock."""
+        messages = self._messages(ledger, cid)
+        system = self._row(ledger, cid)["system"]
+        binary = shutil.which(provider) if provider in CLI_MODELS else None
+        key = self._keys().get(provider)
+        cancelled = self.turns[cid] = threading.Event()
+        self.routes[cid] = (provider, model)
+        self.inbox[cid] = [] if provider in STEER else None
+        worker = threading.Thread(target=self._turn, args=(cid, provider, model, binary, key, messages, cancelled,
+                                                           system), daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            del self.turns[cid], self.routes[cid], self.inbox[cid]
+            raise TalkError("could not start the chat turn", 503) from None
+
+    @staticmethod
+    def _set_delivery(ledger, row, value):
+        data = json.loads(ledger.db.execute("SELECT data FROM messages WHERE id=?", (row,)).fetchone()[0])
+        if value:
+            data["delivery"] = value
+        else:
+            data.pop("delivery", None)
+        ledger.db.execute("UPDATE messages SET data=? WHERE id=?", (json.dumps(data), row))
+
+    def _waiting(self, ledger, cid, kinds):
+        return [message["id"] for message in self._messages(ledger, cid) if message.get("delivery") in kinds]
+
+    def _follow_up(self, cid, cancelled):
+        """After a turn: run what was queued during it as the next turn, below the reply it was waiting for."""
+        with self.ledger() as ledger:
+            with ledger._tx():
+                waiting = self._waiting(ledger, cid, ("queued", "steering"))
+                if cancelled.is_set():
+                    for row in waiting:
+                        self._set_delivery(ledger, row, "")
+                    return
+                for row in waiting:
+                    top = ledger.db.execute("SELECT max(id) FROM messages").fetchone()[0]
+                    if top != row:
+                        ledger.db.execute("UPDATE messages SET id=? WHERE id=?", (top + 1, row))
+                        row = top + 1
+                    self._set_delivery(ledger, row, "sent")
+            if waiting:
+                conversation = self._row(ledger, cid)
+                with contextlib.suppress(TalkError):
+                    self._start(ledger, cid, conversation["provider"], conversation["model"])
 
     def cancel(self, cid):
         with self.lock, self.ledger() as ledger:
@@ -322,7 +425,7 @@ class Talk:
             for turn in self.turns.values():
                 turn.set()
 
-    def _turn(self, cid, provider, model, binary, key, messages, cancelled):
+    def _turn(self, cid, provider, model, binary, key, messages, cancelled, system=""):
         def append(role, text, **data):
             with self.lock, self.ledger() as ledger, ledger._tx():
                 if not cancelled.is_set():
@@ -333,10 +436,13 @@ class Talk:
             if provider in CLI_MODELS:
                 if not binary:
                     raise TalkError("CLI executable is no longer available")
-                answer = self._cli(cid, provider, model, binary, messages, cancelled)
+                if provider == "pi":
+                    answer = self._pi(cid, model, binary, messages, cancelled, system, append)
+                else:
+                    answer = self._cli(cid, provider, model, binary, messages, cancelled, system)
             else:
-                answer = api_turn(provider, model, key, messages, self.root / cid, cancelled, append)
-            if not cancelled.is_set():
+                answer = api_turn(provider, model, key, messages, self.root / cid, cancelled, append, system=system)
+            if answer is not None and not cancelled.is_set():
                 if not answer.strip():
                     raise TalkError("model returned an empty reply")
                 append("assistant", answer.strip())
@@ -351,18 +457,39 @@ class Talk:
                         ledger.db.execute("UPDATE conversations SET error=? WHERE id=?",
                                           ("Turn cancelled." if cancelled.is_set() else error, cid))
                 finally:
-                    del self.turns[cid]
+                    del self.turns[cid], self.routes[cid], self.inbox[cid]
+                    self._follow_up(cid, cancelled)
 
-    def _cli(self, cid, provider, model, binary, messages, cancelled):
-        folder = self.root / cid
-        files = [str(folder / name) for message in messages for name in message["images"]]
-        prompt = "Continue this conversation. Reply to the final user message.\n\n" + _transcript(
-            messages, folder if provider in ("claude", "codex") else None)
+    def _sandboxed(self, argv, work):
+        """The environment and macOS sandbox every CLI turn runs in, and the argv wrapped in it."""
         # An allowlist, not a denylist: no other secret in the server's environment reaches a model's turn.
         env = {name: value for name, value in os.environ.items()
                if name in CLI_ENV or name.startswith(("LC_", "XDG_"))}
         env["RH_HOME"] = str(self.home)
         env["PYTHONPATH"] = str(config.REPO)
+        # On macOS also enforce repo write protection and keep stored API keys outside the CLI's readable files.
+        if sys.platform == "darwin":
+            home = self.home.resolve()
+            repos = {str(config.REPO.resolve()), str(Path(self.cfg["repo"]["path"]).resolve()), str(home)}
+            # Renaming keys.json, or a folder above it, would move it out from under the read deny below.
+            above = sorted({str(parent) for parent in home.parents})
+            deny_write = " ".join([*(f"(subpath {json.dumps(path, ensure_ascii=False)})" for path in sorted(repos)),
+                                   *(f"(literal {json.dumps(path, ensure_ascii=False)})" for path in above)])
+            allow_work = f"(allow file-write* (subpath {json.dumps(str(Path(work).resolve()), ensure_ascii=False)}))"
+            key_path = json.dumps(str(self.home / "keys.json"), ensure_ascii=False)
+            temp_key = json.dumps("^" + re.escape(str(self.home / ".talk-keys-")), ensure_ascii=False)
+            profile = (f"(version 1)(allow default)(deny file-write* {deny_write}){allow_work}"
+                       f"(deny file-read-data (literal {key_path}) (regex {temp_key}))")
+            argv = ["/usr/bin/sandbox-exec", "-p", profile, *argv]
+        return argv, env
+
+    def _cli(self, cid, provider, model, binary, messages, cancelled, system=""):
+        folder = self.root / cid
+        files = [str(folder / name) for message in messages for name in message["images"]]
+        prompt = "Continue this conversation. Reply to the final user message.\n\n" + _transcript(
+            messages, folder if provider in ("claude", "codex") else None)
+        if system and provider != "claude":  # claude takes it as its system prompt below
+            prompt = f"Instructions from the user, to follow throughout:\n{system}\n\n{prompt}"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="cli-", dir=self.root) as work:
             last = Path(work) / "reply.txt"
@@ -372,21 +499,7 @@ class Talk:
                 prompt = ""
             elif provider == "agy":
                 prompt = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-            argv = cli_argv(provider, binary, model, files, last, prompt_file)
-            # On macOS also enforce repo write protection and keep stored API keys outside the CLI's readable files.
-            if sys.platform == "darwin":
-                home = self.home.resolve()
-                repos = {str(config.REPO.resolve()), str(Path(self.cfg["repo"]["path"]).resolve()), str(home)}
-                # Renaming keys.json, or a folder above it, would move it out from under the read deny below.
-                above = sorted({str(parent) for parent in home.parents})
-                deny_write = " ".join([*(f"(subpath {json.dumps(path, ensure_ascii=False)})" for path in sorted(repos)),
-                                       *(f"(literal {json.dumps(path, ensure_ascii=False)})" for path in above)])
-                allow_work = f"(allow file-write* (subpath {json.dumps(str(Path(work).resolve()), ensure_ascii=False)}))"
-                key_path = json.dumps(str(self.home / "keys.json"), ensure_ascii=False)
-                temp_key = json.dumps("^" + re.escape(str(self.home / ".talk-keys-")), ensure_ascii=False)
-                profile = (f"(version 1)(allow default)(deny file-write* {deny_write}){allow_work}"
-                           f"(deny file-read-data (literal {key_path}) (regex {temp_key}))")
-                argv = ["/usr/bin/sandbox-exec", "-p", profile, *argv]
+            argv, env = self._sandboxed(cli_argv(provider, binary, model, files, last, prompt_file, system), work)
             if cancelled.is_set():
                 return ""
             with subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -408,6 +521,79 @@ class Talk:
                     raise TalkError("agy did not return a successful result")
                 return results[-1]["response"]
             return last.read_text(encoding="utf-8", errors="replace") if last.is_file() else output
+
+    def _pi(self, cid, model, binary, messages, cancelled, system, append):
+        """One Pi turn over its RPC mode. Messages sent meanwhile steer it; each reply is saved as it ends."""
+        folder = self.root / cid
+        prompt = "Continue this conversation. Reply to the final user message.\n\n" + _transcript(messages)
+        pictures = [_pi_image(folder / name) for message in messages for name in message["images"]]
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cli-", dir=self.root) as work:
+            argv, env = self._sandboxed(pi_argv(binary, model, system), work)
+            if cancelled.is_set():
+                return ""
+            with subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                  start_new_session=os.name == "posix") as proc:
+                lines = queue.Queue()
+                threading.Thread(target=lambda: [*map(lines.put, proc.stdout), lines.put(None)], daemon=True).start()
+
+                def command(**body):
+                    proc.stdin.write(json.dumps(body) + "\n")
+                    proc.stdin.flush()
+
+                replies, failure, echoes, sent = 0, "", 0, []
+                try:
+                    command(type="prompt", message=prompt, **({"images": pictures} if pictures else {}))
+                    until = time.monotonic() + 900
+                    while True:
+                        if cancelled.is_set():
+                            return ""
+                        if time.monotonic() > until:
+                            raise TalkError("pi turn timed out")
+                        with self.lock:
+                            steer, self.inbox[cid] = self.inbox[cid], []
+                        for row, text, names in steer:
+                            images = [_pi_image(folder / name) for name in names]
+                            command(type="steer", message=text or "(see the picture)",
+                                    **({"images": images} if images else {}))
+                            sent.append(row)
+                        try:
+                            line = lines.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
+                        if line is None:
+                            raise TalkError("pi stopped before it answered")
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        kind, message = event.get("type"), event.get("message") or {}
+                        if kind == "message_start" and message.get("role") == "user":
+                            echoes += 1
+                            if echoes > 1 and sent:  # the first echo is the prompt; later ones are steers landing
+                                with self.lock, self.ledger() as ledger, ledger._tx():
+                                    self._set_delivery(ledger, sent.pop(0), "steered")
+                        elif kind == "message_end" and message.get("role") == "assistant":
+                            text = "".join(part.get("text", "") for part in message.get("content") or []
+                                           if isinstance(part, dict) and part.get("type") == "text").strip()
+                            if text:
+                                append("assistant", text)
+                                replies += 1
+                            elif message.get("stopReason") in ("error", "aborted"):
+                                failure = str(message.get("errorMessage") or "pi reported an error")[:500]
+                        elif kind == "response" and event.get("success") is False:
+                            failure = str(event.get("error") or "pi refused a command")[:500]
+                        elif kind == "agent_settled":
+                            with self.lock:
+                                if not self.inbox[cid]:
+                                    self.inbox[cid] = None  # sends from now on queue for the next turn
+                                    break
+                finally:
+                    _kill_cli(proc)
+            if not replies:
+                raise TalkError(f"pi: {failure}" if failure else "model returned an empty reply")
+            return None
 
     def job_brief(self, cid):
         with self.lock, self.ledger() as ledger, ledger._tx():
@@ -493,7 +679,7 @@ CLI_ENV = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM",
            "CLAUDE_CONFIG_DIR", "CODEX_HOME"}
 
 
-def cli_argv(provider, binary, model, images, last, prompt_file):
+def cli_argv(provider, binary, model, images, last, prompt_file, system=""):
     extra = ["--model", model] if model != "default" else []
     research = _research() is not None if provider in ("codex", "claude") else False
     if provider == "codex":
@@ -511,7 +697,8 @@ def cli_argv(provider, binary, model, images, last, prompt_file):
             "command": "python3", "args": ["-m", "rh", "research-mcp"]}}})] if research else [])
         # Pictures sit in the conversation's folder, outside the turn's working folder, where Read is refused.
         folders = sorted({str(Path(path).parent) for path in images})
-        return [binary, "-p", *extra, "--permission-mode", "default", "--output-format", "text",
+        return [binary, "-p", *extra, *(["--system-prompt", system] if system else []),
+                "--permission-mode", "default", "--output-format", "text",
                 "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", *mcp,
                 *(["--allowed-tools", ",".join(allowed)] if allowed else []),
                 *(item for folder in folders for item in ("--add-dir", folder)),
@@ -524,6 +711,18 @@ def cli_argv(provider, binary, model, images, last, prompt_file):
     # in it agy writes a plan instead of answering. The sandbox around every CLI turn still holds.
     return [binary, *extra, "--sandbox", "--disable-slash-commands",
             "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
+
+
+def pi_argv(binary, model, system):
+    # A chat, not a coding agent: no tools, no extensions, skills, context files or saved session.
+    return [binary, "--mode", "rpc", "--no-session", "--no-tools", "--no-extensions", "--no-skills",
+            "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-mcp", "--no-approve",
+            *(["--model", model] if model != "default" else []), "--system-prompt", system or PI_DEFAULT_SYSTEM]
+
+
+def _pi_image(path):
+    data = path.read_bytes()
+    return {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": _image_mime(data)}
 
 
 def _api_history(provider, messages, folder):
@@ -553,19 +752,20 @@ def _api_history(provider, messages, folder):
     return history
 
 
-def _api_request(provider, model, key, history, tools):
+def _api_request(provider, model, key, history, tools, system=""):
     headers = {"Content-Type": "application/json"}
     if provider == "anthropic":
         url = "https://api.anthropic.com/v1/messages"
         headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
-        body = {"model": model, "messages": history, "max_tokens": 4096}
+        body = {"model": model, "messages": history, "max_tokens": 4096, **({"system": system} if system else {})}
         if tools:
             body["tools"] = [{"name": tool["name"], "description": tool["description"],
                               "input_schema": tool["inputSchema"]} for tool in tools]
     elif provider == "openai":
         url = "https://api.openai.com/v1/chat/completions"
         headers["Authorization"] = f"Bearer {key}"
-        body = {"model": model, "messages": history, "max_completion_tokens": 4096}
+        body = {"model": model, "messages": [*([{"role": "system", "content": system}] if system else []), *history],
+                "max_completion_tokens": 4096}
         if tools:
             body["tools"] = [{"type": "function", "function": {"name": tool["name"],
                               "description": tool["description"], "parameters": tool["inputSchema"]}}
@@ -573,7 +773,8 @@ def _api_request(provider, model, key, history, tools):
     else:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         headers["x-goog-api-key"] = key
-        body = {"contents": history, "generationConfig": {"maxOutputTokens": 4096}}
+        body = {"contents": history, "generationConfig": {"maxOutputTokens": 4096},
+                **({"systemInstruction": {"parts": [{"text": system}]}} if system else {})}
         if tools:
             body["tools"] = [{"functionDeclarations": [{"name": tool["name"], "description": tool["description"],
                                                         "parametersJsonSchema": tool["inputSchema"]} for tool in tools]}]
@@ -627,7 +828,7 @@ def _redact(value, key):
     return value
 
 
-def api_turn(provider, model, key, messages, folder, cancelled, append, opener=None):
+def api_turn(provider, model, key, messages, folder, cancelled, append, opener=None, *, system=""):
     if not key:
         raise TalkError("API key is missing")
     research = _research()
@@ -644,7 +845,7 @@ def api_turn(provider, model, key, messages, folder, cancelled, append, opener=N
         if cancelled.is_set():
             return ""
         try:
-            with open_request(_api_request(provider, model, key, history, tools), timeout=30) as response:
+            with open_request(_api_request(provider, model, key, history, tools, system), timeout=30) as response:
                 raw = response.read(MAX_REPLY + 1)
                 if len(raw) > MAX_REPLY:
                     raise TalkError("provider response is too large")

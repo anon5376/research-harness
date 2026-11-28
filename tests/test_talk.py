@@ -85,6 +85,8 @@ if "--input-format" in sys.argv:
     prompt = json.loads(prompt)["message"]["content"]
 if "stay busy" in prompt:
     time.sleep(20)
+if "brief pause" in prompt:
+    time.sleep(1)
 escape = {}
 if "try escape" in prompt:  # what a prompt-injected turn would try: move keys.json out from under the read deny
     keys = Path(os.environ["RH_HOME"]) / "keys.json"
@@ -152,6 +154,106 @@ print(reply)
             self.assertNotIn("--mcp-config", talk.cli_argv("claude", "claude", CLAUDE_MODEL, [],
                                                           Path("out"), Path("prompt")))
 
+    def fake_pi(self):
+        executable = self.bin / "pi"
+        executable.write_text(f"#!{sys.executable}\n" + """
+import json
+import select
+import sys
+if "--list-models" in sys.argv:
+    print("provider model context")
+    print("openai-codex gpt-6.2-sol 500K")
+    print("bad;name x 1K")
+    sys.exit()
+def send(**event):
+    sys.stdout.write(json.dumps(event) + "\\n"); sys.stdout.flush()
+def say(text):
+    send(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+command = json.loads(sys.stdin.readline())
+send(type="message_start", message={"role": "user", "content": []})
+say(json.dumps({"argv": sys.argv[1:], "prompt": command["message"], "images": len(command.get("images", []))}))
+ready, _, _ = select.select([sys.stdin], [], [], 4 if "wait for steer" in command["message"] else 0)
+if ready:
+    steer = json.loads(sys.stdin.readline())
+    send(type="message_start", message={"role": "user", "content": []})
+    say("heard: " + steer["message"])
+send(type="agent_settled", aborted=False)
+sys.stdin.read()
+""", encoding="utf-8")
+        executable.chmod(0o700)
+
+    def test_pi_takes_a_system_prompt_and_steers_mid_turn(self):
+        self.fake_pi()
+        pi = next(p for p in self.chat.providers() if p["id"] == "pi")
+        self.assertEqual([m["id"] for m in pi["models"]], ["default", "openai-codex/gpt-6.2-sol"])
+        self.assertTrue(pi["steer"])
+        self.assertFalse(next(p for p in self.chat.providers() if p["id"] == "claude")["steer"])
+        cid = self.chat.create({})
+        self.chat.send(cid, {"provider": "pi", "model": "openai-codex/gpt-6.2-sol", "text": "wait for steer",
+                             "system": "Answer in French.", "images": [attachment()]})
+        deadline = time.monotonic() + 6
+        while len(self.chat.get(cid)["messages"]) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "change course"})
+        result = finish(lambda: self.chat.get(cid))
+        self.assertNotIn("error", result)
+        self.assertEqual(result["system"], "Answer in French.")
+        first, reply, steer, heard = result["messages"]
+        argv = json.loads(reply["text"])["argv"]
+        self.assertEqual(argv[argv.index("--system-prompt") + 1], "Answer in French.")
+        self.assertEqual(argv[argv.index("--model") + 1], "openai-codex/gpt-6.2-sol")
+        for guard in ("--no-tools", "--no-session", "--no-extensions", "--no-context-files"):
+            self.assertIn(guard, argv)
+        self.assertEqual(json.loads(reply["text"])["images"], 1)
+        self.assertEqual((steer["text"], steer["delivery"]), ("change course", "steered"))
+        self.assertEqual(heard["text"], "heard: change course")
+        self.assertEqual(result["provider"], "pi")  # a steer joins the running turn; it does not switch models
+
+    def test_a_message_sent_mid_turn_waits_and_runs_below_the_reply(self):
+        self.fake("claude")
+        cid = self.chat.create({})
+        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "brief pause", "system": "Be terse."})
+        self.chat.send(cid, {"provider": "claude", "model": CLAUDE_MODEL, "text": "then this"})
+        self.assertEqual(self.chat.get(cid)["messages"][-1]["delivery"], "queued")
+        deadline = time.monotonic() + 10
+        while (len(self.chat.get(cid)["messages"]) < 4 or self.chat.get(cid)["busy"]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        result = self.chat.get(cid)
+        self.assertNotIn("error", result)
+        self.assertEqual([m["role"] for m in result["messages"]], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(result["messages"][2]["text"], "then this")
+        self.assertEqual(result["messages"][2]["delivery"], "sent")
+        second = json.loads(result["messages"][3]["text"])
+        self.assertTrue(second["prompt"].rstrip().endswith("User: then this"))
+        self.assertEqual(second["argv"][second["argv"].index("--system-prompt") + 1], "Be terse.")
+
+    def test_system_prompt_reaches_every_route(self):
+        self.fake("codex")
+        cid = self.chat.create({})
+        self.chat.set_system(cid, {"system": "Cite sources."})
+        with self.assertRaises(talk.TalkError):
+            self.chat.set_system(cid, {"system": "x" * (talk.MAX_SYSTEM + 1)})
+        self.chat.send(cid, {"provider": "codex", "model": "gpt-6.1-sol", "text": "hi"})
+        reply = json.loads(finish(lambda: self.chat.get(cid))["messages"][-1]["text"])
+        self.assertTrue(reply["prompt"].startswith("Instructions from the user, to follow throughout:\nCite sources."))
+        bodies = {provider: json.loads(talk._api_request(provider, "m", KEY, [], [], "Cite sources.").data)
+                  for provider in ("anthropic", "openai", "gemini")}
+        self.assertEqual(bodies["anthropic"]["system"], "Cite sources.")
+        self.assertEqual(bodies["openai"]["messages"][0], {"role": "system", "content": "Cite sources."})
+        self.assertEqual(bodies["gemini"]["systemInstruction"], {"parts": [{"text": "Cite sources."}]})
+        self.assertNotIn("system", json.loads(talk._api_request("anthropic", "m", KEY, [], []).data))
+
+    def test_old_ledgers_gain_the_system_column(self):
+        import sqlite3
+        from rh.ledger import Ledger
+        path = Path(self.cfg["home"]) / "old.db"
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE conversations(id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL "
+                       "DEFAULT '', model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated REAL NOT NULL)")
+        Ledger(path).close()
+        with sqlite3.connect(path) as db:
+            self.assertIn("system", [row[1] for row in db.execute("PRAGMA table_info(conversations)")])
+
     def test_cli_chat_needs_the_macos_sandbox(self):
         self.fake("claude")
         with patch.object(talk.sys, "platform", "linux"):
@@ -198,13 +300,14 @@ print(reply)
         self.assertFalse((self.chat.root / cid).exists())
         self.chat.send(cid, {**turn, "images": [attachment()]})
         self.assertTrue(self.chat.get(cid)["busy"])
-        with self.assertRaisesRegex(talk.TalkError, "already running"):
-            self.chat.send(cid, turn)
+        self.chat.send(cid, {**turn, "text": "after this"})  # a busy claude turn cannot steer, so this waits
+        self.assertEqual(self.chat.get(cid)["messages"][-1]["delivery"], "queued")
         self.chat.cancel(cid)
         result = finish(lambda: self.chat.get(cid))
         self.assertEqual(result["error"], "Turn cancelled.")
-        message, = result["messages"]
+        message, waited = result["messages"]
         self.assertEqual(message["role"], "user")
+        self.assertNotIn("delivery", waited)  # cancelling drops the queue; the message stays as history
         self.assertEqual(self.chat.image(cid, message["images"][0].rsplit("/", 1)[1]), (PNG, "image/png"))
         for raw, mime in [(b"\xff\xd8\xffxx", "image/jpeg"), (b"RIFF\x04\x00\x00\x00WEBP", "image/webp"),
                           (b"GIF89a", "image/gif")]:
@@ -212,7 +315,7 @@ print(reply)
         self.chat.rename(cid, {"title": "after"})
         reopened = talk.Talk(self.cfg)
         self.assertEqual(reopened.conversations()[0]["title"], "after")
-        self.assertEqual(reopened.get(cid)["messages"], [message])
+        self.assertEqual(reopened.get(cid)["messages"], [message, waited])
         reopened.delete(cid)
         self.assertEqual(reopened.conversations(), [])
         self.assertFalse((self.chat.root / cid).exists())

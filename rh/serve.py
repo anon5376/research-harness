@@ -1192,6 +1192,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         direct_chat.cancel(cid)
                     elif name == "rename":
                         direct_chat.rename(cid, data)
+                    elif name == "system":
+                        direct_chat.set_system(cid, data)
                     elif name == "delete":
                         direct_chat.delete(cid)
                     elif name == "job":

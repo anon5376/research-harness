@@ -2,6 +2,7 @@
 route backoff. It is the only status source; `rh status` reads nothing else."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -45,7 +46,8 @@ CREATE TABLE IF NOT EXISTS routes(
   last_status TEXT NOT NULL, retry_after REAL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS conversations(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated REAL NOT NULL);
+  model TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated REAL NOT NULL,
+  system TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, role TEXT NOT NULL,
   text TEXT NOT NULL, data TEXT NOT NULL, ts REAL NOT NULL, pending_job TEXT);
@@ -68,6 +70,10 @@ class Ledger:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=10000")
         self.db.executescript(_SCHEMA)
+        # Chat ledgers made before custom system prompts lack the column; CREATE TABLE IF NOT EXISTS won't add it.
+        if "system" not in {row[1] for row in self.db.execute("PRAGMA table_info(conversations)")}:
+            with contextlib.suppress(sqlite3.OperationalError):  # another process added it first
+                self.db.execute("ALTER TABLE conversations ADD COLUMN system TEXT NOT NULL DEFAULT ''")
 
     def close(self):
         self.db.close()

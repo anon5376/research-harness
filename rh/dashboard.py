@@ -3367,7 +3367,9 @@ def _talk_pane(view, ctx, feedback):
             f'{convs}{messages}<p data-talk-status role="status">Loading chat…</p>{composer}{job}{keys}{rename}')
     return (_top('<h1 tabindex="-1">Chat</h1>') + feedback
             # One rule so a phone-width screen keeps every control inside the page in either theme.
-            + '<style>[data-talk] :is(textarea,select,input){max-width:100%;box-sizing:border-box}'
+            # A fieldset will not shrink below its widest control (here, the model list) unless told to.
+            + '<style>[data-talk] fieldset{min-width:0}'
+              '[data-talk] :is(textarea,select,input){max-width:100%;box-sizing:border-box}'
               '[data-talk] textarea{width:100%}</style>'
             + f'<div class="page talk" data-talk style="padding:16px;overflow:auto">{body}</div>')
 

@@ -4822,6 +4822,7 @@ class TalkPageTest(unittest.TestCase):
         self.assertEqual(kinds, ["local-agent", "local-shell", "codex-cloud", "gpt-chat"])
         self.assertIn("data-talk-key-remove", body)  # a saved key can be taken back out
         self.assertIn("[data-talk] :is(textarea,select,input){max-width:100%", body)  # nothing runs off a phone
+        self.assertIn("[data-talk] fieldset{min-width:0}", body)  # nor the composer's fieldset, sized to its model list
         for field in ('type="checkbox" name="swarm"', 'name="repo"', 'name="check"', 'name="effort"'):
             self.assertIn(field, job)
         # the policy's models, each tied to the route it runs on

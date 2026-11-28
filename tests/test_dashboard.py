@@ -2852,6 +2852,7 @@ class DashboardTest(unittest.TestCase):
                  + dashboard.render({**live_view(), "new": True, "swarm": {"models": ["swe-2-max"], "judge": "swe-2-max",
                                     "choices": ["swe-2-max"]}}, NOW, token=TOKEN)  # and the composer's swarm popover
                  + inbox(live_view())
+                 + dashboard.render({**live_view(), "talk": True}, NOW, token=TOKEN)  # and Chat, whose list talk.js moves
                  + dashboard.render(opened(swarm, "fix.best", kind="local-shell", state="waiting"), NOW, token=TOKEN))
         rendered = set(" ".join(re.findall(r'class="([^"]*)"', pages)).split())
         self.assertEqual(sorted(selected - made - rendered), [])
@@ -3669,6 +3670,39 @@ console.log(JSON.stringify([
         self.assertLessEqual(dashboard.PLAIN.count("\n"), 200)
         self.assertNotIn("window.RHBackground = ", dashboard.SCRIPT)  # bg.js rides only with the styled page
 
+    def test_the_plain_theme_keeps_the_qa_fixes(self):
+        # Each line is a defect two browser passes found in the plain theme; losing any one of them brings it back.
+        css = dashboard.PLAIN
+        self.assertIn(".st .k { stroke: Canvas; }", css)  # Done and Failed keep their tick and cross
+        self.assertIn(".sr, .vh {", css)  # the Inbox's hidden group name stays hidden
+        # the mode hides worker options in the job composer only, never in Chat's "Make this a job" route list
+        for sheet in (css, dashboard.STYLE):
+            self.assertNotRegex(sheet, r'html\[data-mode="\w+"\] select\[name="kind"\]')
+            self.assertIn('html[data-mode="coding"] form.compose select[name="kind"] option[value="gpt-chat"]', sheet)
+        # and a group whose only rows the mode hides goes too, heading and all
+        self.assertIn('html[data-mode="coding"] .jobs .group:not(:has(.row:not([data-where="chat"])))', css)
+        # the current job, inbox item and conversation draw their ring inside, where an overflow box cannot clip it
+        for current in (".lane .row[aria-current] a.item", "a.ib[aria-current]", ".talk-convs [aria-current=\"true\"]"):
+            self.assertRegex(css, re.escape(current) + r" \{ outline: 2px solid currentColor; outline-offset: -2px; \}")
+        self.assertRegex(css, r"\.jd-side \{[^}]*border-left: 1px solid;")
+        self.assertRegex(css, r"\.jd-head-in \{ display: flex;")  # the title and its worker in one row
+        self.assertRegex(css, r"li\.chk, \.timeline \.row \{ display: flex; align-items: baseline; gap: 8px; \}")
+        self.assertIn(".swarm-sel .ic", css)  # no stray chevron after the native Judge select
+        self.assertRegex(css, r"\.nav a \{[^}]*color: CanvasText; text-decoration: none;")  # no raw blue links
+        self.assertIn(".lane .item .time { flex: none; font-size: 11px; color: inherit;", css)  # readable in dark mode
+        self.assertRegex(css, r":is\(a\.btn, summary\.btn, a\.new-job\) \{[^}]*height: 21\.5px;")  # a native button's height
+        # Today: the repository's name heads the page, over the seats, over the composer
+        self.assertIn(".sea-page .compose-intro { grid-row: 1;", css)
+        self.assertIn(".sea-page form.compose { grid-row: 3;", css)
+        # the dialogs close with the word, as v0.1's did; the styled theme keeps its cross
+        page = dashboard.render(live_view(), NOW, token=TOKEN)
+        self.assertIn('<span class="x-g" aria-hidden="true">×</span><span class="x-w" aria-hidden="true">Close</span>', page)
+        self.assertIn(".x-g { display: none; }", css)
+        self.assertIn(".x-w { display: none; }", dashboard.STYLE)
+        # a theme applied in Settings reloads the page it was applied on, not Today
+        app = (dashboard._WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn("if (ok && form.matches('.theme-form')) { location.reload(); return; }", app)
+
     def test_the_palette_has_a_way_out_without_a_keyboard(self):
         # On a phone there is no esc key: a Cancel button closes the palette, and the script wires it.
         pal = re.search(r'<dialog class="pal".*?</dialog>', dashboard.render(live_view(), NOW, token=TOKEN), re.S).group(0)
@@ -4123,6 +4157,21 @@ console.log(JSON.stringify([
         effort = re.search(r'<select class="effort-pick" name="effort" data-route="local-agent".*?</select>', form, re.S).group(0)
         self.assertIn('<option value="max" selected>Max</option>', effort)
         self.assertIn('<span class="ef-name">Max</span>', form)
+
+    def test_the_inbox_asks_a_gpt_pro_chat_once(self):
+        # The Inbox heads the item with its ask; a card that repeats it as a heading of its own must fail, and the job
+        # page, which has no such heading, keeps the card's.
+        view = live_view()
+        view["live"].append({"id": "deep-dive", "state": "handoff", "paused": False, "detail": "", "external_id": None})
+        view["inbox"].append({"id": 21, "kind": "chat", "job": "deep-dive", "created": NOW - 4, "resolved": None,
+                              "action": "Ask ChatGPT", "detail": "", "resolution": None})
+        view["meta"] = {"deep-dive": {"kind": "gpt-chat", "brief": "Compare the designs.", "created": NOW - 5}}
+        detail = re.search(r'data-region="ib-detail".*?</section>', inbox(view, 21), re.S).group(0)
+        self.assertIn('class="ask-card chat-card"', detail)
+        self.assertEqual(text(detail).count("Ask GPT Pro, then paste its reply"), 1)
+        spec = {"id": "deep-dive", "kind": "gpt-chat", "brief": "Compare the designs."}
+        page = dashboard.render(opened(view, "deep-dive", kind="gpt-chat", spec=spec), NOW, token=TOKEN)
+        self.assertIn("<h3>Ask GPT Pro, then paste its reply</h3>", page)
 
     def test_a_gpt_pro_chat_hands_off_and_reads_its_reply(self):
         # A chat job waiting on you without its prompt, a Copy, the way to ChatGPT and a /reply form for that job;
@@ -4812,12 +4861,12 @@ class TalkPageTest(unittest.TestCase):
         self.assertIn("data-talk>", body)
         tags = Page(body).tags
         textarea = [a for t, a in tags if t == "textarea"]
-        self.assertEqual([a.get("name") for a in textarea], ["system", "text"])  # the system prompt, then the message
+        self.assertEqual([a.get("name") for a in textarea], ["text", "system"])  # the message, then the system prompt
         files = [a for t, a in tags if t == "input" and a.get("type") == "file"]
         self.assertEqual(len(files), 1)
         self.assertEqual(set(files[0]["accept"].split(",")), {"image/png", "image/jpeg", "image/webp", "image/gif"})
         self.assertIn("multiple", files[0])
-        self.assertIn("<summary>Make this a job</summary>", body)
+        self.assertIn("data-talk-job-open", body)  # a button opens "Make this a job" in a dialog
         job = re.search(r"<form[^>]*data-talk-job>.*?</form>", body, re.S).group(0)
         kinds = re.findall(r'<option value="([^"]*)">', re.search(r'<select name="kind">.*?</select>', job).group(0))
         self.assertEqual(kinds, ["local-agent", "local-shell", "codex-cloud", "gpt-chat"])
@@ -4836,26 +4885,49 @@ class TalkPageTest(unittest.TestCase):
         # the composer carrying the model picker, a model filter and the system prompt. A page that loses any of
         # them, or a talk.js that stops sending the prompt, steering or queueing, or tagging delivered messages, fails.
         body = pane(self.talk())
-        side = re.search(r'<aside class="talk-side".*?</aside>', body, re.S).group(0)
+        side = re.search(r'<section class="talk-side".*?</section>', body, re.S).group(0)
         self.assertIn("data-talk-convs", side)
         self.assertIn("data-talk-new", side)
         main = re.search(r'<section class="talk-main".*?</section>', body, re.S).group(0)
         self.assertLess(main.index('class="talk-head"'), main.index("data-talk-messages"))
         self.assertLess(main.index("data-talk-messages"), main.index("data-talk-composer"))
         composer = re.search(r"<form[^>]*data-talk-composer>.*?</form>", body, re.S).group(0)
-        for hook in ("data-talk-route", "data-talk-model-q", "data-talk-system-box", 'id="talk-system"',
-                     "data-talk-system-save", "data-talk-send", "data-talk-cancel"):
+        for hook in ("data-talk-route", "data-talk-model-q", "data-talk-system-open", "data-talk-keys-open",
+                     "data-talk-send", "data-talk-cancel", "data-talk-steer-hint"):
             self.assertIn(hook, composer)
+        # Send is the box's last control, at its foot; Cancel shows only while a reply runs
+        send = re.search(r'<span class="talk-send">(.*?)</span>', composer).group(1)
+        self.assertTrue(send.endswith("data-talk-send>Send</button>"), send)
+        self.assertIn("data-talk-cancel hidden>", send)
+        self.assertIn("Pi reads this after the reply it is writing; Cancel stops it now.", composer)
+        # v0.1's system prompt: a dialog with the prompt, Save and Cancel, not a fold that grows the composer
+        system = re.search(r"<dialog[^>]*data-talk-system-dialog.*?</dialog>", body, re.S).group(0)
+        for hook in ('id="talk-system"', 'form="talk-system-f"', "data-talk-system-save>Save<", 'value="cancel"'):
+            self.assertIn(hook, system)
+        self.assertNotIn("<details", body)  # no fold anywhere on the page: the job and the keys open dialogs too
+        # the conversation's actions wait for a conversation, under its title
+        self.assertRegex(body, r'<h1 id="talk-title"[^>]*>New chat</h1><div class="talk-acts" data-talk-acts hidden>')
         source = (dashboard._WEB / "talk.js").read_text(encoding="utf-8")
-        for said in ("'/system'", "body.system = system", "'Steer'", "'Queue'", "'steered'", "'queued'", "steer === true"):
+        for said in ("'/system'", "body.system = system", "'Steer'", "'Queue'", "'steered'", "'queued'", "steer === true",
+                     "'steering…'", "q('[data-talk-steer-hint]').hidden = !steer", "q('[data-talk-acts]').hidden = none"):
             self.assertIn(said, source)
+        # one sidebar: the list moves into the app's sidebar while Chat shows, and leaves with it, and the jobs give
+        # way to it there
+        self.assertIn("bar.insertBefore(side", source)
+        self.assertIn("if (S.side) S.side.remove()", source)
+        self.assertIn('body[data-open="talk"] .side:has(.talk-side) .lane{display:none}', body)
+        # a reply is headed by its model, and the time is a hover, not a line of its own
+        self.assertIn("m.role === 'assistant' ? modelName(m)", source)
+        self.assertNotIn("el('time'", source)
+        # an API provider without a key says so: the unavailable branch must not swallow it
+        self.assertIn("!off ? '' : p.kind === 'api' && p.has_key === false ? ' (needs a key)' : ' (unavailable)'", source)
         # sending stays open while a reply runs: the busy flag never disables Send
         self.assertIn("sendBtn.disabled = ", source)
         self.assertNotRegex(source, r"sendBtn\.disabled = [^;]*\bbusy\b")
 
     def test_the_api_key_input_is_a_password_field_that_never_holds_a_value(self):
         body = pane(self.talk())
-        self.assertIn("<summary>API keys</summary>", body)
+        self.assertRegex(body, r'<dialog class="talk-dlg" data-talk-keys-dialog[^>]*><header><h2 id="talk-keys-h">API keys</h2>')
         keys = [a for t, a in Page(body).tags if t == "input" and a.get("name") == "key"]
         self.assertEqual(len(keys), 1)
         self.assertEqual(keys[0].get("type"), "password")

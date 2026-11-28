@@ -1,5 +1,6 @@
 // The Chat page (/talk): conversations, messages, a composer with pictures, "Make this a job" and API keys, all
-// over /talk/api. It rides in /app.js and does nothing on a page without [data-talk]. app.js swaps panes when it
+// over /talk/api. The conversation list moves into the app's sidebar while Chat is shown, so the page has one
+// sidebar, as v0.1 had; it goes back out with the page. It rides in /app.js and does nothing on a page without [data-talk]. app.js swaps panes when it
 // moves between pages and fires rh:page after each update, so this starts when a Chat pane appears and stops when
 // it goes. Every request carries the page's token as ?t=, and POST bodies carry it as "t" too.
 (() => {
@@ -50,7 +51,7 @@
     for (const kid of kids) if (kid != null) node.append(kid);
     return node;
   }
-  const q = sel => S.root.querySelector(sel);
+  const q = sel => S.root.querySelector(sel) || (S.side && S.side.querySelector(sel));
 
   function fail(message) {
     const box = q('[data-talk-error]');
@@ -78,7 +79,8 @@
     let many = false;
     for (const p of S.providers) {
       const off = !p.available;
-      const note = off ? ' (unavailable)' : p.kind === 'api' && p.has_key === false ? ' (needs a key)' : '';
+      // an API provider is unavailable because it has no key: say that, since a key is what makes it work
+      const note = !off ? '' : p.kind === 'api' && p.has_key === false ? ' (needs a key)' : ' (unavailable)';
       const name = p.label || p.id, models = p.models || [];
       const option = (m, text) => el('option', { value: routeValue(p.id, m.id), text, disabled: off, title: m.id });
       if (models.length > MANY_MODELS) {
@@ -144,7 +146,9 @@
       return el('li', {}, b);
     }));
     if (!S.convs.length) list.append(el('li', { text: S.backend ? 'No conversations yet.' : 'None to show.' }));
-    q('[data-talk-rename]').disabled = q('[data-talk-delete]').disabled = !S.current || !S.backend;
+    const none = !S.current || !S.backend;
+    q('[data-talk-rename]').disabled = q('[data-talk-delete]').disabled = q('[data-talk-job-open]').disabled = none;
+    q('[data-talk-acts]').hidden = none;
   }
   async function loadConversations() {
     S.convs = (await api('conversations')) || [];
@@ -192,6 +196,21 @@
 
   // ---- messages ----
   const WHO = { user: 'You', assistant: 'Assistant', tool: 'Tool', job: 'Job' };
+  // A reply is headed by the model that wrote it, as v0.1 heads it: the provider's label for that model, else the
+  // id's last part (openrouter/anthropic/claude-haiku-5-5 reads claude-haiku-5-5).
+  function modelName(m) {
+    const id = typeof m.model === 'string' ? m.model : '';
+    const p = m.provider ? providerOf(m.provider) : null;
+    const known = p && (p.models || []).find(x => x.id === id);
+    if (known && known.label) return known.label;
+    if (id) return id.slice(id.lastIndexOf('/') + 1);
+    return p ? p.label || p.id : m.provider || WHO.assistant;
+  }
+  const TAGS = {
+    steering: ['steering…', 'Sent; Pi takes it once the reply it is writing ends'],
+    steered: ['steered', 'Pi took it after the reply it was writing'],
+    queued: ['queued', 'Runs after the current reply'],
+  };
   function source(s) {
     const url = typeof s === 'string' ? s : s && (s.url || s.href);
     const label = typeof s === 'string' ? s : s && (s.title || s.label || s.url || s.href) || '';
@@ -201,12 +220,12 @@
   }
   function message(m) {
     const li = el('li', { 'data-role': m.role });
-    const delivery = m.delivery === 'steered' || m.delivery === 'queued' ? m.delivery : '';
-    if (delivery) li.dataset.delivery = delivery;
-    li.append(el('p', { class: 'talk-who' }, el('strong', { text: WHO[m.role] || m.role || 'Message' }),
-      m.ts != null ? ' ' : null, m.ts != null ? el('small', {}, el('time', { text: when(m.ts) })) : null,
-      delivery ? ' ' : null, delivery ? el('small', { class: 'talk-tag', text: delivery,
-        title: delivery === 'steered' ? 'Sent into the reply that was running' : 'Runs after the current reply' }) : null));
+    const tag = TAGS[m.delivery] || null;  // "sent" needs no tag
+    if (tag) li.dataset.delivery = m.delivery;
+    const who = m.role === 'assistant' ? modelName(m) : WHO[m.role] || m.role || 'Message';
+    const at = when(m.ts);
+    li.append(el('p', { class: 'talk-who', title: at || null }, el('strong', { text: who }),
+      tag ? ' ' : null, tag ? el('small', { class: 'talk-tag', text: tag[0], title: tag[1] }) : null));
     if (m.role === 'job' && m.job && m.job.id) {
       const href = withToken('/job/' + encodeURIComponent(m.job.id));
       li.append(el('p', {}, el('a', { href, 'data-nav': true, text: 'Job ' + m.job.id }), m.job.state ? ' · ' + m.job.state : ''));
@@ -229,7 +248,7 @@
   function renderConversation(conv) {
     S.conv = conv;
     const title = q('[data-talk-title]');
-    title.textContent = conv ? conv.title || 'Untitled' : 'Messages';
+    title.textContent = conv ? conv.title || 'Untitled' : 'New chat';
     const list = q('[data-talk-messages]');
     const msgs = conv && Array.isArray(conv.messages) ? conv.messages : [];
     const sig = JSON.stringify(msgs);
@@ -252,12 +271,12 @@
     if (S.systemFor !== sysFor) {
       S.systemFor = sysFor;
       const box = q('#talk-system');
-      box.value = conv && typeof conv.system === 'string' ? conv.system : '';
-      q('[data-talk-system-box]').open = Boolean(box.value);
+      if (!q('[data-talk-system-dialog]').open) box.value = conv && typeof conv.system === 'string' ? conv.system : '';
       q('[data-talk-system-note]').textContent = '';
+      systemMark();
     }
     if (conv && conv.error) fail(conv.error);
-    status(conv && conv.busy ? 'Working… Send now steers the reply or queues after it.' : S.sending ? 'Sending…' : '');
+    status(conv && conv.busy ? 'Working…' : S.sending ? 'Sending…' : '');
     controls();
   }
 
@@ -307,9 +326,11 @@
     // While a reply runs, Send stays: the message is steered into it when its provider steers, else queued after it.
     const sendBtn = q('[data-talk-send]');
     const running = busy && S.conv ? providerOf(S.conv.provider) : null;
-    sendBtn.textContent = !busy ? 'Send' : running && running.steer === true ? 'Steer' : 'Queue';
+    const steer = busy && Boolean(running && running.steer === true);
+    sendBtn.textContent = !busy ? 'Send' : steer ? 'Steer' : 'Queue';
     sendBtn.disabled = !S.backend || S.sending || !chosenRoute() || (!text && !pics);
-    q('[data-talk-cancel]').disabled = !S.backend || !busy;
+    q('[data-talk-steer-hint]').hidden = !steer;
+    q('[data-talk-cancel]').hidden = !S.backend || !busy;
     const jobBtn = q('[data-talk-job] button[type="submit"]');
     jobBtn.disabled = !S.backend || !S.current;
     for (const o of q('[data-talk-job] select[name="model"]').querySelectorAll('optgroup')) {
@@ -318,6 +339,12 @@
     }
     const model = q('[data-talk-job] select[name="model"]');
     if (model.selectedOptions[0] && model.selectedOptions[0].disabled) model.value = '';
+  }
+  // The System prompt button says when this conversation has one.
+  function systemMark() {
+    const set = Boolean(q('#talk-system').value.trim());
+    const b = q('[data-talk-system-open]');
+    b.textContent = set ? 'System prompt (set)' : 'System prompt';
   }
   async function send(e) {
     e.preventDefault();
@@ -347,14 +374,15 @@
       if (withSystem) body.system = system;
       const sent = await api('conversations/' + encodeURIComponent(id) + '/send', body);
       if (withSystem && S.conv && S.current === id) S.conv.system = system;
-      const how = sent && (sent.delivery === 'steered' || sent.delivery === 'queued') ? sent.delivery : '';
+      const how = sent && ['steering', 'steered', 'queued'].includes(sent.delivery) ? sent.delivery : '';
       if (S !== mine) return;
       store.set('route', routeValue(route.provider, route.model));
       S.drafts.delete(id);
       box.value = '';
       renderPreviews();
       fail('');
-      if (how) status(how === 'steered' ? 'Steered into the running reply.' : 'Queued after the running reply.');
+      if (how) status(how === 'queued' ? 'Queued after the running reply.'
+        : how === 'steering' ? 'Pi takes it once the reply it is writing ends.' : 'Steered.');
       if (S.conv) S.conv.busy = true;
       await loadConversations().catch(() => {});
       S.sending = false;
@@ -376,6 +404,12 @@
     S = { root, providers: [], convs: [], current: store.get('conv'), conv: null, sig: '', timer: 0, drafts: new Map(),
           sending: false, backend: false };
     root.dataset.ready = '1';
+    const side = root.querySelector('.talk-side'), bar = document.querySelector('.side');
+    if (side && bar) {
+      S.side = side;
+      const foot = bar.querySelector('.side-foot');
+      bar.insertBefore(side, foot && foot.parentElement === bar ? foot : null);
+    }
     // The log keeps its latest message in view while you are at its foot, also when the composer grows or shrinks
     // under it (an opened system prompt, a picture, the model filter); scroll up and it stays where you put it.
     const log = q('[data-talk-messages]');
@@ -401,18 +435,34 @@
     file.addEventListener('change', () => { addImages([...file.files]); file.value = ''; });
     q('[data-talk-route]').addEventListener('change', controls);
     q('[data-talk-model-q]').addEventListener('input', filterModels);
-    q('[data-talk-system-save]').addEventListener('click', () => {
-      const system = q('#talk-system').value, note = q('[data-talk-system-note]');
-      if (new TextEncoder().encode(system).length > MAX_SYSTEM_BYTES) { fail('The system prompt is over 64 KiB.'); return; }
-      if (!S.current) { note.textContent = 'It is sent with your first message.'; return; }
-      note.textContent = '';
+    const sysDialog = q('[data-talk-system-dialog]');
+    q('[data-talk-system-open]').addEventListener('click', () => {
+      S.systemBefore = q('#talk-system').value;
+      q('[data-talk-system-note]').textContent = '';
+      sysDialog.returnValue = '';  // Escape keeps the last value, so a cancelled edit must not read as a save
+      sysDialog.showModal();
+    });
+    sysDialog.addEventListener('close', () => {
+      if (!S) return;
+      const box = q('#talk-system');
+      if (sysDialog.returnValue !== 'save') { box.value = S.systemBefore || ''; systemMark(); return; }
+      const system = box.value;
+      if (new TextEncoder().encode(system).length > MAX_SYSTEM_BYTES) {
+        box.value = S.systemBefore || ''; systemMark(); fail('The system prompt is over 64 KiB.'); return;
+      }
+      systemMark();
+      if (!S.current) { status('The system prompt is sent with your first message.'); return; }
       const id = S.current;
       act(async () => {
         await api('conversations/' + encodeURIComponent(id) + '/system', { system });
         if (S.conv && S.current === id) S.conv.system = system;
-        note.textContent = 'Saved.';
+        status('System prompt saved.');
       }, 'Saving the system prompt');
     });
+    const keysDialog = q('[data-talk-keys-dialog]');
+    q('[data-talk-keys-open]').addEventListener('click', () => { q('[data-talk-key-note]').textContent = ''; keysDialog.showModal(); });
+    const jobDialog = q('[data-talk-job-dialog]');
+    q('[data-talk-job-open]').addEventListener('click', () => { q('[data-talk-job-note]').textContent = ''; jobDialog.showModal(); });
     q('[data-talk-cancel]').addEventListener('click', () => act(async () => {
       await api('conversations/' + encodeURIComponent(S.current) + '/cancel', {});
       await refresh();
@@ -443,7 +493,7 @@
       act(async () => {
         await api('conversations/' + encodeURIComponent(S.current) + '/delete', {});
         S.drafts.delete(S.current);
-        S.current = null; store.set('conv', null);
+        S.current = null; S.systemFor = undefined; store.set('conv', null);
         restoreDraft();
         await loadConversations();
         await refresh();
@@ -530,6 +580,7 @@
     if (!S) return;
     clearTimeout(S.timer);
     if (S.resize) S.resize.disconnect();
+    if (S.side) S.side.remove();  // the jobs come back to the sidebar with the next page
     S = null;
   }
 

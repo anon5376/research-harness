@@ -898,6 +898,8 @@ document.addEventListener('submit', async e => {
   } catch (err) { reached = false; say = 'The app did not answer. Is rh serve still running?'; }
   btn.removeAttribute('aria-busy');
   const ok = reached && (code === null || code === 0);
+  // a new theme is a new stylesheet: load this same page again, wherever the server's answer would have gone
+  if (ok && form.matches('.theme-form')) { location.reload(); return; }
   if (early) early();
   if (!(ok && landed)) toast(say || (ok ? label + ': done.' : label + ' did not work.'), ok, out);
   if (!landed) play(btn, ok ? 'ok' : 'no', ok ? 900 : 400);

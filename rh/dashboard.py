@@ -1234,14 +1234,14 @@ def _chat_reply_form(ctx, jid, lead):
                           variant="reply-box", primary=lead)
 
 
-def _chat_card(ctx, jid, spec, item, lead, include_reply=True):
+def _chat_card(ctx, jid, spec, item, lead, include_reply=True, titled=True):
     """A GPT Pro chat waiting on you: the prompt to copy, the way to ChatGPT, and the box its reply goes in."""
     model = (spec.get("model") or {}).get("requested") if isinstance(spec.get("model"), dict) else None
     when = (_when(item["created"], ctx["now"], f"inbox:{item['id']}", "asked ")
             if item and _number(item.get("created")) else "")
     when_html = f'{_SEP_HTML}{when}' if when else ""
     out = [f'<p class="label">{_dot("warn")}Needs you{when_html}</p>'
-           '<h3>Ask GPT Pro, then paste its reply</h3>'
+           + ('<h3>Ask GPT Pro, then paste its reply</h3>' if titled else '') +
            f'<p class="detail">Start a new chat with {_text(model or "GPT Pro")} in ChatGPT and paste this prompt. When '
            'it has answered, paste the whole reply below; the reply is the job\'s result.</p>'
            f'<pre class="prompt" id="prompt-{_text(jid)}" tabindex="0">{_text(spec.get("brief", ""))}</pre>']
@@ -2999,7 +2999,7 @@ def _ib_detail(ctx, entry, settled, view, missing, lead=None):
         elif kind == "chat" and jid:
             meta = ctx["meta"].get(jid) or {}
             parts.append(_chat_card(ctx, jid, {"brief": meta.get("brief", ""), "model": meta.get("model") or {}},
-                                    item, True))
+                                    item, True, titled=False))  # the pane's own heading already asks it
         elif _setup_item(item, ctx["ready"]):
             parts.append(_setup_card(ctx, view, True))
         elif _native_item(item):
@@ -3277,7 +3277,8 @@ def _team_dialog(ctx):
                        "icons": {p: _ic(p, True) for p in ("claude", "devin", "openai")}})
     return ('<dialog class="team" id="team" aria-labelledby="team-title"><header><h2 id="team-title" tabindex="-1">'
             'Swarm teams</h2><span class="team-saved" data-team-saved role="status" aria-live="polite"></span>'
-            '<form method="dialog"><button class="icon-btn" aria-label="Close swarm teams">×</button></form></header>'
+            '<form method="dialog"><button class="icon-btn x-btn" aria-label="Close swarm teams">'
+            '<span class="x-g" aria-hidden="true">×</span><span class="x-w" aria-hidden="true">Close</span></button></form></header>'
             f'<form class="team-form" action="/settings/swarm-presets" method="post" data-team-form>{_hidden(ctx, [])}'
             '</form><form action="/settings/swarm-active" method="post" data-team-active>'
             f'{_hidden(ctx, [])}</form><div class="team-body" data-team-body>'
@@ -3301,8 +3302,8 @@ def _settings(ctx, preset, tint="cobalt", theme="styled"):
              f'{_hidden(ctx, [])}<fieldset><legend>Background</legend><div class="background-choices">{choices}</div>'
              f'</fieldset><fieldset><legend>Colour</legend><div class="tint-choices">{tints}</div></fieldset></form>')
     return ('<dialog class="settings" id="settings" aria-labelledby="settings-title"><header>'
-            '<h2 id="settings-title" tabindex="-1" autofocus>Settings</h2><form method="dialog"><button class="icon-btn" aria-label="Close settings">'
-            '×</button></form></header><div class="settings-body">'
+            '<h2 id="settings-title" tabindex="-1" autofocus>Settings</h2><form method="dialog"><button class="icon-btn x-btn" aria-label="Close settings">'
+            '<span class="x-g" aria-hidden="true">×</span><span class="x-w" aria-hidden="true">Close</span></button></form></header><div class="settings-body">'
             + (looks + pick if theme == "styled" else pick) +
             f'{_swarm_settings(ctx)}<footer><button type="button" data-keys class="btn quiet small" hidden>'
             'Keyboard shortcuts <kbd>?</kbd></button></footer></div></dialog>' + _team_dialog(ctx))
@@ -3326,16 +3327,21 @@ def _talk_pane(view, ctx, feedback):
                 groups.append(f'<optgroup label="{_text(label)}" data-route="{route}">{options}</optgroup>')
     routes = "".join(f'<option value="{key}">{word}</option>' for key, word in _TALK_ROUTES)
     efforts = '<option value="">Default</option>' + "".join(f'<option value="{k}">{w}</option>' for k, w in _EFFORTS)
-    keys = ('<details class="talk-keys"><summary>API keys</summary><form method="post" action="/talk" data-talk-keys>'
+    close = '<form method="dialog" class="talk-x"><button>Close</button></form>'
+    # API keys live in a dialog the composer opens, so the conversation keeps the width.
+    keys = ('<dialog class="talk-dlg" data-talk-keys-dialog aria-labelledby="talk-keys-h"><header>'
+            f'<h2 id="talk-keys-h">API keys</h2>{close}</header><form method="post" action="/talk" data-talk-keys>'
             '<p><label>Provider <select name="provider" data-talk-key-provider></select></label></p>'
             '<p><label>Key <input type="password" name="key" autocomplete="off" required></label></p>'
             '<p><button type="submit">Save key</button> <button type="button" data-talk-key-remove>Remove key</button></p>'
-            '<p data-talk-key-note role="status"></p></form><ul data-talk-keylist></ul></details>')
-    # The conversations take v0.1's sessions column: a title row with a New chat button, the list, keys at the foot.
-    convs = ('<aside class="talk-side" aria-labelledby="talk-h"><div class="talk-side-head"><h1 id="talk-h" tabindex="-1">Chat'
-             f'</h1><button type="button" data-talk-new aria-label="New chat" title="New chat">{_ic("new", True)}</button>'
-             f'</div><ul class="talk-convs" data-talk-convs></ul>{keys}</aside>')
-    job = ('<details class="talk-job"><summary>Make this a job</summary><form method="post" action="/talk" data-talk-job>'
+            '<p data-talk-key-note role="status"></p></form><ul data-talk-keylist></ul></dialog>')
+    # The conversations take v0.1's sessions list: talk.js moves this into the app's sidebar, in place of the jobs,
+    # so Chat has one sidebar. Without scripts it stays here, above the conversation.
+    convs = ('<section class="talk-side" aria-labelledby="talk-h"><div class="talk-side-head"><h2 id="talk-h">Chats'
+             f'</h2><button type="button" data-talk-new aria-label="New chat" title="New chat">{_ic("new", True)}</button>'
+             '</div><ul class="talk-convs" data-talk-convs></ul></section>')
+    job = ('<dialog class="talk-dlg" data-talk-job-dialog aria-labelledby="talk-job-h"><header>'
+           f'<h2 id="talk-job-h">Make this a job</h2>{close}</header><form method="post" action="/talk" data-talk-job>'
            f'<p><label>Route <select name="kind">{routes}</select></label> '
            '<label><input type="checkbox" name="swarm"> Swarm</label></p>'
            f'<p><label>Model <select name="model"><option value="">Default for the route</option>{"".join(groups)}'
@@ -3344,53 +3350,67 @@ def _talk_pane(view, ctx, feedback):
            'placeholder="optional"></label> <label>Check <input type="text" name="check" autocomplete="off" '
            'spellcheck="false" placeholder="optional, e.g. pytest -q"></label></p>'
            '<p><button type="submit">Make this a job</button></p><p data-talk-job-note role="status"></p>'
-           '</form></details>')
-    head = ('<header class="talk-head"><h2 id="talk-title" data-talk-title>Messages</h2><span class="talk-acts">'
-            '<button type="button" data-talk-rename disabled>Rename</button> '
-            f'<button type="button" data-talk-delete disabled>Delete</button> {job}</span></header>')
+           '</form></dialog>')
+    # v0.1's session header: the title, and under it, left-aligned, what can be done with an open conversation.
+    head = ('<header class="talk-head"><h1 id="talk-title" tabindex="-1" data-talk-title>New chat</h1>'
+            '<div class="talk-acts" data-talk-acts hidden><button type="button" data-talk-rename disabled>Rename</button> '
+            '<button type="button" data-talk-delete disabled>Delete</button> '
+            '<button type="button" data-talk-job-open disabled>Make this a job…</button></div></header>')
     messages = '<ol class="talk-log" data-talk-messages role="log" aria-label="Messages"></ol>'
-    # The composer, pinned at the foot: its controls on one line (the model picker first), the message box and Send.
-    # The system prompt is saved per conversation; a new one sends it with its first message.
+    # The composer, pinned at the foot: its controls on one line (the model picker first), then the message box with
+    # Send at its bottom right; Cancel shows only while a reply runs. The system prompt is saved per conversation in
+    # its own dialog; a new conversation sends it with its first message.
+    system = ('<dialog class="talk-dlg" data-talk-system-dialog aria-labelledby="talk-system-h"><header>'
+              '<h2 id="talk-system-h">System prompt</h2></header>'
+              '<p class="talk-dlg-note">Instructions the model reads before this conversation.</p>'
+              '<textarea id="talk-system" name="system" rows="12" maxlength="65536" form="talk-system-f" '
+              'aria-labelledby="talk-system-h" placeholder="Instructions the model reads before the conversation">'
+              '</textarea><form method="dialog" id="talk-system-f" class="talk-dlg-acts">'
+              '<button value="save" data-talk-system-save>Save</button> <button value="cancel" formnovalidate>'
+              'Cancel</button> <span data-talk-system-note role="status"></span></form></dialog>')
     composer = ('<form method="post" action="/talk" class="talk-compose" data-talk-composer><fieldset>'
                 '<legend class="sr">Message</legend><div class="talk-controls">'
                 '<label>Model <select name="route" data-talk-route><option value="">Loading…</option></select></label>'
                 '<input type="search" class="talk-model-q" data-talk-model-q placeholder="Filter models" '
                 'aria-label="Filter the models" autocomplete="off" hidden>'
+                '<button type="button" data-talk-keys-open>API keys</button>'
+                '<button type="button" data-talk-system-open aria-haspopup="dialog">System prompt</button>'
                 '<label>Pictures <input type="file" name="images" data-talk-file multiple '
                 'accept="image/png,image/jpeg,image/webp,image/gif"></label>'
-                '<span data-talk-status role="status">Loading chat…</span>'
-                '<details class="talk-system" data-talk-system-box><summary>System prompt</summary>'
-                '<textarea id="talk-system" name="system" rows="4" maxlength="65536" '
-                'placeholder="Instructions the model reads before the conversation"></textarea>'
-                '<p><button type="button" data-talk-system-save>Save prompt</button> '
-                '<span data-talk-system-note role="status"></span></p></details></div>'
+                '<span data-talk-status role="status">Loading chat…</span></div>'
                 '<ul class="talk-previews" data-talk-previews></ul><p data-talk-images-note role="status"></p>'
                 '<div class="talk-box"><label class="sr" for="talk-text">Your message</label>'
                 '<textarea id="talk-text" name="text" rows="3" placeholder="Write a message… Enter sends, Shift+Enter adds a line">'
-                '</textarea><span class="talk-send"><button type="submit" data-talk-send>Send</button>'
-                '<button type="button" data-talk-cancel disabled>Cancel</button></span></div></fieldset></form>')
-    rename = ('<dialog data-talk-rename-dialog aria-labelledby="talk-rename-h"><form method="dialog">'
+                '</textarea><span class="talk-send"><button type="button" data-talk-cancel hidden>Cancel</button>'
+                '<button type="submit" data-talk-send>Send</button></span></div>'
+                '<p class="talk-hint" data-talk-steer-hint hidden>Pi reads this after the reply it is writing; '
+                'Cancel stops it now.</p></fieldset></form>')
+    rename = ('<dialog class="talk-dlg" data-talk-rename-dialog aria-labelledby="talk-rename-h"><form method="dialog">'
               '<h2 id="talk-rename-h">Rename conversation</h2><p><label>Title <input type="text" name="title" '
               'maxlength="200" autocomplete="off"></label></p><p><button value="save">Save</button> '
               '<button value="cancel" formnovalidate>Cancel</button></p></form></dialog>')
     main = (f'<section class="talk-main" aria-labelledby="talk-title">{head}<p data-talk-error role="alert" hidden></p>'
             f'<noscript><p>The chat needs JavaScript.</p></noscript>{messages}{composer}</section>')
     return (feedback
-            # The layout rides with the page so both themes get it: the conversations beside the conversation, whose
-            # messages scroll between its header and the composer. A fieldset will not shrink below its widest control
-            # (here, the model list) unless told to, and every control stays inside the page.
+            # The layout rides with the page so both themes get it: the conversation's messages scroll between its
+            # header and the composer. A fieldset will not shrink below its widest control (here, the model list)
+            # unless told to, and every control stays inside the page.
             + '<style>[data-talk] fieldset{min-width:0}[data-talk] fieldset{margin:0;padding:0;border:0}'
               '[data-talk] :is(textarea,select,input){max-width:100%;box-sizing:border-box}'
               '[data-talk] textarea{width:100%}'
-              '.talk{display:grid;grid-template-columns:minmax(10rem,13rem) minmax(0,1fr);height:100%;min-height:0}'
-              '.talk-side{display:flex;flex-direction:column;min-height:0;padding:8px 8px 8px 0;border-right:1px solid GrayText}'
-              '.talk-convs{flex:1;min-height:0;overflow:auto;list-style:none;margin:0;padding:0}'
-              '.talk-main{display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;min-width:0;min-height:0;'
-              'padding-left:8px}.talk-head{grid-row:1}[data-talk-error]{grid-row:2}.talk-compose{grid-row:4}'
+              '.talk{display:grid;grid-template-rows:auto minmax(0,1fr);height:100%;min-height:0}'
+              '.talk-convs{list-style:none;margin:0;padding:0}'
+              '.side .talk-side{display:flex;flex-direction:column;flex:1 1 auto;min-height:3rem}'
+              '.side .talk-convs{flex:1;min-height:0;overflow:auto}'
+              'body[data-open="talk"] .side:has(.talk-side) .lane{display:none}'
+              '.talk-main{grid-row:2;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;min-width:0;min-height:0}'
+              '.talk-head{grid-row:1}[data-talk-error]{grid-row:2}.talk-compose{grid-row:4}'
               '.talk-log{grid-row:3;overflow:auto;min-height:0;list-style:none;margin:0;padding:0}'
               '.talk-box{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;align-items:end}'
-              '.talk-send{display:grid;gap:4px}</style>'
-            + f'<div class="page talk" data-talk>{convs}{main}{rename}</div>')
+              '.talk-send{display:flex;gap:4px;align-items:flex-end}'
+              '.talk-side-head,.talk-acts,.talk-controls{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}'
+              '.talk-head{padding:8px 0}.talk-head h1{margin:0}.talk-acts{margin-top:6px}</style>'
+            + f'<div class="page talk" data-talk>{convs}{main}{rename}{keys}{job}{system}</div>')
 
 
 def render(view: dict, now: float, token: str | None = None, result=None) -> str:

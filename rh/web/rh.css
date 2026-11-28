@@ -552,6 +552,7 @@ pre.log.err { color: var(--text); }
   margin-bottom: 6px; }
 .ib-list .head h2 { font-size: 13px; }
 /* Read aloud, never drawn: a lone group's name, which the top bar's count already says. */
+.x-w { display: none; } /* the plain theme's Close word; this theme draws the cross */
 .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .ib-list .head:has(> h2 > .vh:only-child):not(:has(.tabs)) { min-height: 0; }
 /* then the first row's text starts 13px under the divider, on the detail's first line */
@@ -1037,8 +1038,8 @@ html[data-mode="coding"] .jobs .row[data-where="chat"],
 html[data-mode="research"] .jobs .row:is([data-where="mac"], [data-where="cloud"]) { display: none; }
 html[data-mode="coding"] .jobs .group:not(:has(.row:not([data-where="chat"]))),
 html[data-mode="research"] .jobs .group:not(:has(.row:not([data-where="mac"], [data-where="cloud"]))) { display: none; }
-html[data-mode="coding"] select[name="kind"] option[value="gpt-chat"],
-html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
+html[data-mode="coding"] form.compose select[name="kind"] option[value="gpt-chat"],
+html[data-mode="research"] form.compose select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
 html[data-live-app] .pane:has(.sea-page) { background: transparent; }
 html[data-mode="research"] .jobs .list:not(:has(.row[data-where="chat"]))::after,
 html[data-mode="coding"] .jobs .list:not(:has(.row:is([data-where="mac"], [data-where="cloud"])))::after {
@@ -1150,8 +1151,8 @@ html[data-live-app] .sea-page::before { background: radial-gradient(ellipse at c
   :is(.worker-picker, .compose-tools) select::picker-icon::picker-icon {
     color: rgb(255 255 255 / .5); transition: rotate .15s; }
   :is(.worker-picker, .compose-tools) select:open::picker-icon:open::picker-icon { rotate: 180deg; }
-  html[data-mode="coding"] select[name="kind"] option[value="gpt-chat"],
-  html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
+  html[data-mode="coding"] form.compose select[name="kind"] option[value="gpt-chat"],
+  html[data-mode="research"] form.compose select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
 }
 
 .lg-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
@@ -1267,8 +1268,8 @@ html.lg-on[data-live-app] .app > .side.side { border: 0; border-radius: 0;
   :is(.worker-picker, .c-row) select option:checked { background: rgb(255 255 255 / .12); color: #fff; }
   :is(.worker-picker, .c-row) select option::checkmark { order: 1; margin-left: auto; font-size: 12px; color: rgb(255 255 255 / .7); }
   :is(.worker-picker, .c-row) select::picker-icon { color: rgb(255 255 255 / .45); }
-  html[data-mode="coding"] select[name="kind"] option[value="gpt-chat"],
-  html[data-mode="research"] select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
+  html[data-mode="coding"] form.compose select[name="kind"] option[value="gpt-chat"],
+  html[data-mode="research"] form.compose select[name="kind"] option:not([value="gpt-chat"]) { display: none; }
 }
 @supports (appearance: base-select) {
   :is(.worker-picker, .c-row) select::picker-icon::picker-icon {

@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from rh import collect, contract, gitx, lease, notify, oslock, protocol
+from rh import collect, contract, gitx, hooks, lease, notify, oslock, protocol
 from rh.adapters import local_shell
 from rh.adapters.codex_cloud import RouteUnavailable
 from rh.config import REPO
@@ -50,13 +50,14 @@ def single_instance(home):
 
 class Supervisor:
     def __init__(self, ledger, cfg, *, cloud=None, caps=None, policy=None, clock=time.time, send=notify.send,
-                 gate_runner=None, pinned=None):
+                 gate_runner=None, pinned=None, no_hooks=False):
         self.led, self.cfg, self.cloud, self.clock, self.send = ledger, cfg, cloud, clock, send
         self.home, self.repo = Path(cfg["home"]), Path(cfg["repo"]["path"])
         self.caps = caps if caps is not None else contract.load_caps(REPO / "caps.toml", self.home / "caps.toml")
         self.policy = policy if policy is not None else contract.load_policy(REPO / "policy.toml")
         self.gate_runner = gate_runner
         self.pinned = pinned or (lambda sha: gitx.on_remote(self.repo, sha))
+        self.no_hooks = bool(no_hooks)
         self.probes = self.launch_attempts = 0
         self._faults = set()
 
@@ -211,8 +212,20 @@ class Supervisor:
         self.led.route_fail(name, str(h.get("detail", "health probe failed"))[:120])
         return False
 
+    def _run_hooks(self, j, event, extra=None):
+        payload = {"job": j["id"], "kind": j["spec"]["kind"], "state": j.get("state"), **(extra or {})}
+        hr = hooks.run(self.home, event, payload, match_value=j["spec"]["kind"], disabled=self.no_hooks)
+        for rec in hr.records:
+            self.led.event("hook", j["id"], **rec)
+        return hr
+
     def _launch_cloud(self, j):
         jid, spec, env = j["id"], j["spec"], self.cfg["cloud"]["env_id"]
+        hr = self._run_hooks(j, "pre_launch", {"route": CLOUD})
+        if not hr.allowed:
+            self.led.set_state(jid, "held", f"hook veto: {hr.reason}")
+            self._inbox("hook-veto", hr.reason, jid, "pre_launch hook blocked launch")
+            return False
         prompt = protocol.task_prompt(jid, j["pinned_sha"], spec["brief"], spec["write_paths"],
                                       network="net" in spec["needs"])
         pdir = self.home / "prompts"
@@ -299,6 +312,11 @@ class Supervisor:
 
     def _launch_local(self, j):
         jid, spec = j["id"], j["spec"]
+        hr = self._run_hooks(j, "pre_launch", {"route": LOCAL})
+        if not hr.allowed:
+            self.led.set_state(jid, "held", f"hook veto: {hr.reason}")
+            self._inbox("hook-veto", hr.reason, jid, "pre_launch hook blocked launch")
+            return None
         self.led.set_state(jid, "launching")
         pid = local_shell.start(self.home / "jobs" / jid, self.home / spec["write_root"], spec["command"],
                                 heavy=spec["heavy"], lease_cfg=self.cfg["lease"])
@@ -457,8 +475,16 @@ class Supervisor:
 
     def _finish(self, j, state, rec, s):
         rec["ended"] = self.clock()
+        if rec.get("duration_s") is None and isinstance(rec.get("started"), (int, float)):
+            rec["duration_s"] = round(max(0.0, float(rec["ended"]) - float(rec["started"])), 3)
+        self._run_hooks(j, "post_collect", {"state": state, "detail": rec.get("detail", "")})
         self.led.finish(j["id"], state, rec)
         s["finished"] += 1
+        if state == "blocked":
+            self._run_hooks(j, "on_refusal", {"state": state, "refusals": rec.get("refusals", []),
+                                              "detail": rec.get("detail", "")})
+        self._run_hooks(j, "on_finish", {"state": state, "detail": rec.get("detail", ""),
+                                         "duration_s": rec.get("duration_s")})
         self._notify(f"{j['id']} {state}", f"{j['id']} ended {state}: {rec.get('detail', '')}")
 
     # reporting

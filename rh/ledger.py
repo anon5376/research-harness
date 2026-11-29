@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS jobs(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL, spec TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1, write_root TEXT, route TEXT, external_id TEXT, external_url TEXT,
   pinned_sha TEXT, detail TEXT NOT NULL DEFAULT '', heartbeat REAL, started REAL, created REAL NOT NULL,
-  updated REAL NOT NULL);
+  updated REAL NOT NULL, parent_id TEXT NOT NULL DEFAULT '', relation TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, job TEXT, kind TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts(job TEXT PRIMARY KEY, state TEXT NOT NULL, data TEXT NOT NULL, ts REAL NOT NULL);
@@ -76,6 +76,15 @@ class Ledger:
             except sqlite3.OperationalError:  # fine only if another process added it first
                 if "system" not in {row[1] for row in self.db.execute("PRAGMA table_info(conversations)")}:
                     raise
+        # Job ledgers created before fork/resume lineage lack parent_id and relation columns.
+        job_cols = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        for col in ("parent_id", "relation"):
+            if col not in job_cols:
+                try:
+                    self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    if col not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
+                        raise
 
     def close(self):
         self.db.close()
@@ -87,21 +96,30 @@ class Ledger:
         return _Tx(self.db)
 
     # jobs
-    def add_job(self, spec, pinned_sha=None):
+    def add_job(self, spec, pinned_sha=None, parent_id="", relation=""):
         now = self.clock()
         with self._tx():
             if self.db.execute("SELECT 1 FROM jobs WHERE id=?", (spec["id"],)).fetchone():
                 raise LedgerError(f"job {spec['id']} already exists; a new attempt needs a new revision id")
             self.db.execute(
-                "INSERT INTO jobs(id, kind, state, spec, revision, write_root, pinned_sha, created, updated)"
-                " VALUES(?, ?, 'draft', ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs(id, kind, state, spec, revision, write_root, pinned_sha, created, updated, parent_id, relation)"
+                " VALUES(?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (spec["id"], spec["kind"], json.dumps(spec, sort_keys=True), spec.get("revision", 1),
-                 spec.get("write_root"), pinned_sha, now, now))
-            self._event("job-added", spec["id"], {"kind": spec["kind"]}, now)
+                 spec.get("write_root"), pinned_sha, now, now, str(parent_id or ""), str(relation or "")))
+            ev = {"kind": spec["kind"]}
+            if parent_id:
+                ev["parent_id"] = str(parent_id)
+            if relation:
+                ev["relation"] = str(relation)
+            self._event("job-added", spec["id"], ev, now)
 
     def job(self, job_id):
         row = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         return _job(row) if row else None
+
+    def children(self, job_id):
+        rows = self.db.execute("SELECT * FROM jobs WHERE parent_id=? ORDER BY created, id", (job_id,)).fetchall()
+        return [_job(r) for r in rows]
 
     def jobs(self, states=None):
         rows = self.db.execute("SELECT * FROM jobs ORDER BY created, id").fetchall()
@@ -121,10 +139,13 @@ class Ledger:
         missing = [k for k in RECEIPT_KEYS if k not in receipt]
         if missing:
             raise LedgerError(f"receipt for {job_id} lacks {', '.join(missing)}")
+        rec = dict(receipt)
+        if rec.get("duration_s") is None and isinstance(rec.get("started"), (int, float)) and isinstance(rec.get("ended"), (int, float)):
+            rec["duration_s"] = round(max(0.0, float(rec["ended"]) - float(rec["started"])), 3)
         with self._tx():
-            self._move(job_id, state, receipt.get("detail", ""), {})
+            self._move(job_id, state, rec.get("detail", ""), {})
             self.db.execute("INSERT INTO receipts(job, state, data, ts) VALUES(?, ?, ?, ?)",
-                            (job_id, state, json.dumps(receipt, sort_keys=True), self.clock()))
+                            (job_id, state, json.dumps(rec, sort_keys=True), self.clock()))
             if also is not None:
                 also()
 

@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +53,49 @@ def poll(run_dir, pid):
 def tail(run_dir, lines=5):
     p = Path(run_dir) / "out.log"
     return p.read_text(errors="replace", encoding="utf-8").splitlines()[-lines:] if p.is_file() else []
+
+
+def read_log(run_dir, tail_lines=None):
+    """Return all lines (or the last `tail_lines`) from out.log."""
+    p = Path(run_dir) / "out.log"
+    if not p.is_file():
+        return []
+    lines = p.read_text(errors="replace", encoding="utf-8").splitlines()
+    return lines[-tail_lines:] if tail_lines and tail_lines > 0 else lines
+
+
+def terminate(run_dir, pid, grace=2.0):
+    """Terminate a detached local-shell process group cleanly (SIGTERM -> grace -> SIGKILL)."""
+    run_dir = Path(run_dir)
+    if not pid or not _alive(pid):
+        return {"killed": False, "was_alive": False}
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        exit_code = -9
+    else:
+        exit_code = -signal.SIGTERM
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    break
+            deadline = time.monotonic() + (grace if sig == signal.SIGTERM else 1.0)
+            while time.monotonic() < deadline and _alive(pid):
+                time.sleep(0.05)
+            if not _alive(pid):
+                exit_code = -int(sig)
+                break
+    exit_file = run_dir / "exit"
+    if run_dir.is_dir() and not exit_file.is_file():
+        tmp = run_dir / "exit.tmp"
+        tmp.write_text(str(exit_code), encoding="utf-8")
+        tmp.replace(exit_file)
+    return {"killed": True, "was_alive": True, "exit": exit_code}
 
 
 def _alive(pid):

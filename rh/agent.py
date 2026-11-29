@@ -37,7 +37,7 @@ def _within(path, root):
         return False
 
 
-def _devin(binary, work, brief, extra, answer):
+def _devin(binary, work, brief, extra, answer, permission_mode="workspace-edits"):
     """Run one prompt through `devin acp` (JSON-RPC over stdio) and write its last message to answer.md."""
     model = extra[extra.index("--model") + 1] if "--model" in extra else None
     proc = subprocess.Popen([binary, "acp", *(["--model", model] if model else [])], cwd=work, text=True,
@@ -55,8 +55,9 @@ def _devin(binary, work, brief, extra, answer):
         call = params.get("toolCall") or {}
         kind = call.get("kind") or "other"
         places = [loc.get("path", "") for loc in call.get("locations") or [] if isinstance(loc, dict)]
+        can_write = permission_mode != "plan"
         allow = kind in ("read", "search", "think") or (
-            kind in ("edit", "delete", "move") and places and all(_within(p, work) for p in places))
+            can_write and kind in ("edit", "delete", "move") and places and all(_within(p, work) for p in places))
         wanted = ("allow_once",) if allow else ("reject_once", "reject_always")
         option = next((o for o in params.get("options", []) if o.get("kind") in wanted
                        and o.get("optionId", "").strip() != "plan_bypass"), None)  # never bypass, as T3
@@ -247,6 +248,14 @@ def main(argv):
     if "--check" in extra[:-1]:  # a swarm's judge: the command that checks each run's changes first
         at = extra.index("--check")
         check, extra = extra[at + 1], extra[:at] + extra[at + 2:]
+    perm_mode = "workspace-edits"
+    if "--permission-mode" in extra[:-1]:
+        at = extra.index("--permission-mode")
+        perm_mode, extra = extra[at + 1], extra[:at] + extra[at + 2:]
+    max_budget = None
+    if "--max-budget-usd" in extra[:-1]:
+        at = extra.index("--max-budget-usd")
+        max_budget, extra = extra[at + 1], extra[:at] + extra[at + 2:]
     out = Path.cwd()
     scratch = Path(tempfile.mkdtemp(prefix="rh-agent-"))
     work = scratch / "repo"
@@ -265,12 +274,19 @@ def main(argv):
         (out / "base").write_text(base + "\n", encoding="utf-8")  # the commit the changes apply to
         answer = out / "answer.md"
         if provider == "codex":
-            code = subprocess.run([binary, "exec", "--sandbox", "workspace-write", "--cd", str(work),
+            sandbox = "read-only" if perm_mode == "plan" else "workspace-write"
+            code = subprocess.run([binary, "exec", "--sandbox", sandbox, "--cd", str(work),
                                    "--output-last-message", str(answer), *extra, brief]).returncode
         elif provider == "devin":
-            code = _devin(binary, work, brief, extra, answer)
+            code = _devin(binary, work, brief, extra, answer, permission_mode=perm_mode)
         else:
-            argv = [binary, "-p", brief, *extra, "--permission-mode", "acceptEdits", "--output-format", "text"]
+            claude_mode = {"plan": "plan", "no-prompt": "dontAsk", "restricted": "acceptEdits"}.get(
+                perm_mode, "acceptEdits")
+            argv = [binary, "-p", brief, *extra, "--permission-mode", claude_mode, "--output-format", "text"]
+            if perm_mode == "restricted":
+                argv.append("--restricted")
+            if max_budget is not None:
+                argv += ["--max-budget-usd", str(max_budget)]
             with answer.open("w", encoding="utf-8") as said:
                 code = subprocess.run(argv, cwd=work, stdin=subprocess.DEVNULL, stdout=said).returncode
         if answer.exists():  # the copy is deleted below, so its paths in the answer become repo-relative

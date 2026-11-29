@@ -24,7 +24,40 @@ def receipt(job, route, checks, **extra):
            "model_served": None, "ended": None, "external_id": job.get("external_id"),
            "external_url": job.get("external_url"), "pinned_sha": job.get("pinned_sha"), "started": job.get("started")}
     out.update(extra)
+    if out.get("duration_s") is None and isinstance(out.get("started"), (int, float)) and isinstance(out.get("ended"), (int, float)):
+        out["duration_s"] = round(max(0.0, float(out["ended"]) - float(out["started"])), 3)
     return out
+
+
+def _usage_from(path: Path) -> dict:
+    """Read optional usage.json (turns, input_tokens, output_tokens, cost_usd) if present."""
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k in ("turns", "input_tokens", "output_tokens"):
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out[k] = v
+    cost = raw.get("cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+        out["cost_usd"] = round(float(cost), 6)
+    return out
+
+
+def _limit_exceeded(spec: dict, usage: dict) -> str:
+    mt = spec.get("max_turns")
+    if mt is not None and isinstance(usage.get("turns"), int) and usage["turns"] > mt:
+        return f"limit exceeded: max_turns ({usage['turns']} > {mt})"
+    mb = spec.get("max_budget_usd")
+    if mb is not None and isinstance(usage.get("cost_usd"), (int, float)) and usage["cost_usd"] > mb:
+        return f"limit exceeded: max_budget_usd (${usage['cost_usd']:.4f} > ${mb:.4f})"
+    return ""
 
 
 def collect_cloud(job, cloud, repo, home, gate_runner=None):
@@ -69,15 +102,32 @@ def collect_cloud(job, cloud, repo, home, gate_runner=None):
                   "wrong-job": f"RESULT.json names another job: {e}"}.get(e.kind, f"invalid RESULT.json: {e}")
         return state, receipt(job, "codex-cloud", [], detail=_cut(detail), **base)
     try:
-        served = json.loads(raw).get("model")
+        raw_doc = json.loads(raw)
+        served = raw_doc.get("model") if isinstance(raw_doc, dict) else None
+        usage_raw = raw_doc.get("usage") if isinstance(raw_doc, dict) and isinstance(raw_doc.get("usage"), dict) else {}
     except (ValueError, AttributeError):
-        served = None
+        served, usage_raw = None, {}
     base["model_served"] = served or "unknown"
+    usage = {}
+    for k in ("turns", "input_tokens", "output_tokens"):
+        v = usage_raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            usage[k] = v
+    cost = usage_raw.get("cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+        usage["cost_usd"] = round(float(cost), 6)
+    base.update(usage)
     checks = [dict(c, where="cloud") for c in res["checks"]]
     state, detail = res["state"], res["summary"]
     if state == "blocked":
         return "blocked", receipt(job, "codex-cloud", checks, detail=_cut("refused: " + "; ".join(res["refusals"])),
                                   refusals=[_cut(r) for r in res["refusals"]], summary=_cut(res["summary"]), **base)
+    if spec.get("permission_mode") == "plan" and any(not p.startswith(spec["write_root"]) for p in paths):
+        return "failed", receipt(job, "codex-cloud", checks, detail="plan mode forbids workspace changes", **base)
+    over = _limit_exceeded(spec, usage)
+    if over:
+        return "truncated", receipt(job, "codex-cloud", checks, detail=_cut(over), summary=_cut(res["summary"]),
+                                    outputs=res["outputs"], **base)
     if state == "done" and spec.get("accept"):
         code = (gate_runner or run_gate)(spec["accept"], wt)
         checks.append({"cmd": spec["accept"], "exit": code, "where": "local"})
@@ -97,19 +147,30 @@ NO_RESULT = 66  # rh/agent.py exits with this when an agent ended cleanly with n
 
 def collect_local(job, exit_code, cwd, log_tail=(), gate_runner=None):
     spec = job["spec"]
+    cwd = Path(cwd)
+    usage = _usage_from(cwd / "usage.json")
     checks = [{"cmd": " ".join(spec["command"]), "exit": exit_code, "where": "local"}]
     if exit_code == NO_RESULT and any(Path(str(a)).name == "agent.py" for a in spec["command"]):  # an agent's run only
         return "no_result", receipt(job, "local-shell", checks, detail="the agent ended with no answer and no changes",
-                                    log_tail=list(log_tail))
+                                    log_tail=list(log_tail), **usage)
     if exit_code != 0:
         return "capacity" if exit_code == 75 else "failed", receipt(
-            job, "local-shell", checks, detail=_cut(f"command exited {exit_code}"), log_tail=list(log_tail))
+            job, "local-shell", checks, detail=_cut(f"command exited {exit_code}"), log_tail=list(log_tail), **usage)
+    if spec.get("permission_mode") == "plan":
+        patch = cwd / "changes.patch"
+        if patch.is_file() and patch.stat().st_size > 0:
+            return "failed", receipt(job, "local-shell", checks, detail="plan mode forbids workspace changes",
+                                     log_tail=list(log_tail), **usage)
+    over = _limit_exceeded(spec, usage)
+    if over:
+        return "truncated", receipt(job, "local-shell", checks, detail=_cut(over), log_tail=list(log_tail), **usage)
     if spec.get("accept"):
         code = (gate_runner or run_gate)(spec["accept"], cwd)
         checks.append({"cmd": spec["accept"], "exit": code, "where": "local"})
         if code != 0:
-            return "failed", receipt(job, "local-shell", checks, detail=f"acceptance gate exited {code}")
-    return "done", receipt(job, "local-shell", checks, detail="command and gate exited 0", log_tail=list(log_tail))
+            return "failed", receipt(job, "local-shell", checks, detail=f"acceptance gate exited {code}", **usage)
+    return "done", receipt(job, "local-shell", checks, detail="command and gate exited 0", log_tail=list(log_tail),
+                           **usage)
 
 
 def run_gate(command, cwd, timeout=1800):

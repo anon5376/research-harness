@@ -750,6 +750,7 @@ function apply(doc, nav) {
   mark();
   filter();
   applyMode();
+  filterLane();
   document.dispatchEvent(new Event('rh:page'));
   wake();
   if (!nav) {
@@ -1312,7 +1313,80 @@ document.addEventListener('toggle', e => {
   const f = field(d), at = document.activeElement;
   if (f && !(d.contains(at) && at.matches('input, textarea'))) f.focus();
 }, true);
+function filterLane() {
+  const input = $('[data-lane-filter]');
+  if (!input) return;
+  const q = input.value.trim().toLowerCase();
+  const clear = $('[data-lane-clear]'), count = $('[data-lane-count]'), empty = $('[data-lane-empty]');
+  let shown = 0, total = 0;
+  for (const row of $$('.side .jobs .row')) {
+    total++;
+    const hay = (row.textContent + ' ' + (row.dataset.key || '') + ' ' + (row.dataset.pill || '')).toLowerCase();
+    const ok = !q || q.split(/\s+/).every(tok => hay.includes(tok));
+    row.hidden = !ok;
+    if (ok) shown++;
+  }
+  for (const grp of $$('.side .jobs .group')) {
+    if (!q) {
+      if (grp.dataset.fhidden) { grp.hidden = false; delete grp.dataset.fhidden; }
+      continue;
+    }
+    const any = $$('.row', grp).some(r => !r.hidden);
+    if (!any && !grp.hidden) { grp.hidden = true; grp.dataset.fhidden = '1'; }
+    else if (any && grp.dataset.fhidden) { grp.hidden = false; delete grp.dataset.fhidden; }
+  }
+  if (clear) clear.hidden = !q;
+  if (count) { count.hidden = !q; count.textContent = q ? `${shown}/${total}` : ''; }
+  if (empty) empty.hidden = !q || shown > 0;
+}
+function filterKeys() {
+  const input = $('[data-keys-filter]'), dl = $('#keys dl'), empty = $('[data-keys-empty]');
+  if (!input || !dl) return;
+  const q = input.value.trim().toLowerCase();
+  const kids = Array.from(dl.children);
+  let shown = 0;
+  for (let i = 0; i < kids.length; i += 2) {
+    const dt = kids[i], dd = kids[i + 1];
+    if (!dt || !dd) continue;
+    const ok = !q || (dt.textContent + ' ' + dd.textContent).toLowerCase().includes(q);
+    dt.hidden = dd.hidden = !ok;
+    if (ok) shown++;
+  }
+  if (empty) empty.hidden = shown > 0;
+}
+function jumpSection(step) {
+  const list = $$('.pane [data-jump]');
+  if (!list.length) return;
+  const cur = document.activeElement && document.activeElement.closest('[data-jump]');
+  let i = list.indexOf(cur);
+  i = i < 0 ? (step >= 0 ? 0 : list.length - 1) : (i + step + list.length) % list.length;
+  const target = list[i];
+  if (target.tagName === 'DETAILS') target.open = true;
+  const focusEl = target.tagName === 'DETAILS' ? ($('summary', target) || target) : target;
+  if (!focusEl.hasAttribute('tabindex') && focusEl.tagName !== 'SUMMARY') focusEl.tabIndex = -1;
+  focusEl.focus({ preventScroll: true });
+  target.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+}
+document.addEventListener('input', e => {
+  if (e.target.matches('[data-lane-filter]')) filterLane();
+  else if (e.target.matches('[data-keys-filter]')) filterKeys();
+});
+document.addEventListener('click', e => {
+  if (e.target.closest && e.target.closest('[data-lane-clear]')) {
+    const f = $('[data-lane-filter]');
+    if (f) { f.value = ''; filterLane(); f.focus(); }
+  }
+});
 document.addEventListener('keydown', e => {
+  if (e.target.matches && e.target.matches('[data-lane-filter]')) {
+    if (e.key === 'Enter') {
+      const first = $$('.side .jobs .row:not([hidden]) a.item')[0];
+      if (first) { e.preventDefault(); go(first.href, true); }
+    } else if (e.key === 'Escape') {
+      e.preventDefault(); e.target.value = ''; filterLane(); e.target.blur();
+    }
+    return;
+  }
   const t = e.target;
   if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
     e.preventDefault();
@@ -1341,7 +1415,17 @@ document.addEventListener('keydown', e => {
   const inbox = $('.nav a[href^="/inbox"]');
   if (e.key === 'j' || e.key === 'ArrowDown') move(1);
   else if (e.key === 'k' || e.key === 'ArrowUp') move(-1);
-  else if (e.key === '?' && keys) keys.showModal();
+  else if (e.key === '/') {
+    const f = $('[data-lane-filter]');
+    if (f) { f.focus(); f.select(); } else return;
+  }
+  else if (e.key === ']') jumpSection(1);
+  else if (e.key === '[') jumpSection(-1);
+  else if (e.key === '?' && keys) {
+    const kf = $('[data-keys-filter]');
+    if (kf) { kf.value = ''; filterKeys(); }
+    keys.showModal();
+  }
   else if (e.key === 'i' && inbox) go(inbox.href, true);
   else if (e.key === 'n' && $('[data-k="n"]')) {
     const f = $('.pane textarea[name="brief"]');

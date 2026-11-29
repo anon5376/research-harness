@@ -57,7 +57,7 @@ def contrast(a, b):
 
 TOKEN = "serve-token-1"
 ROUTES = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", "/tick", "/job", "/job/cancel",
-          "/checks", "/again", "/setup", "/handoff", "/appearance")
+          "/job/fork", "/checks", "/again", "/setup", "/handoff", "/appearance")
 UNSEEN = {"id": 10, "kind": "operator-step", "job": None, "action": supervisor.ENV_STEP.format(env="research-harness"),
           "detail": "codex cloud answered: cloud exec exited 1: Error: environment 'research-harness' not found; run "
                     "`codex cloud` to list available environments. Cloud jobs wait and launch by themselves",

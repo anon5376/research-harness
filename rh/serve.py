@@ -23,7 +23,7 @@ import tomllib
 import urllib.parse
 import webbrowser
 
-from rh import chat, cli, config, contract, dashboard, gitx, goals, hierarchy, lease, oslock, seats, talk
+from rh import chat, cli, config, contract, dashboard, format as fmt, gitx, goals, hierarchy, lease, oslock, seats, talk
 from rh.ledger import TERMINAL, Ledger
 from rh.supervisor import AlreadyRunning, single_instance
 
@@ -46,6 +46,7 @@ _ART = {f"/{name}": dashboard._WEB / name for name in dashboard.BACKGROUNDS}
 _HOST_TTL = 2.0  # seconds a reading of this machine's load and memory pressure is reused across page loads
 _SETTLED = 86400  # how far back the Inbox looks for settled items
 _POSTS = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", "/tick", "/job", "/job/cancel",
+          "/job/kill", "/job/fork",
           "/checks", "/again", "/setup", "/handoff", "/reply", "/appearance", "/settings/swarm",
           "/settings/swarm-presets", "/settings/swarm-active", "/settings/models", *talk.POSTS)
 # The app's check pace: every _FAST seconds for _BURST seconds after something changes; every _BUSY seconds while a
@@ -521,6 +522,13 @@ def _action(cfg, path, fields):
         return ["cloud", "handoff", "--", value("job")]
     if path == "/job/cancel":
         return ["job", "cancel", "--reason=" + value("reason"), "--", value("job")]
+    if path == "/job/kill":
+        return ["job", "kill", "--reason=" + (value("reason").strip() or "killed from the app"), "--", value("job")]
+    if path == "/job/fork":
+        argv = ["job", "fork"]
+        if value("changed").strip():
+            argv.append("--changed=" + value("changed").strip())
+        return [*argv, "--", value("job")]
     if path == "/job" and "swarm" in fields:
         _, text = _swarm_file(cfg, _draft(fields))
         return ["goal", "add", "--", str(_upload(cfg, value("id").strip(), ".toml", text))]
@@ -587,6 +595,8 @@ def _say(path, fields, ok, made=None, swarm=None):
         "/reply": f"Saved the reply. {job} is done.",
         "/land": f"Saved to the local branch cloud/{job}.",
         "/job/cancel": f"Cancelled {job}.",
+        "/job/kill": f"Killed {job}.",
+        "/job/fork": f"Forked {job} into {made or 'a new run'}.",
         "/tick": "Checked.",
         "/setup": "Environment ID saved. Cloud jobs start on the next check.",
     }.get(path, "Done.")
@@ -1371,6 +1381,28 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                                         shown["swarm_final"] = check  # the kept tree's own check, when it ran
                             skip += (name,)
                     shown["files"], shown["peek"] = _files(root, skip=skip)
+                    # Load structured RESULT.json when present (local or collected cloud worktree)
+                    res_file = root / "RESULT.json"
+                    if res_file.is_file() and not res_file.is_symlink():
+                        try:
+                            parsed_res = json.loads(res_file.read_text(encoding="utf-8"))
+                            if isinstance(parsed_res, dict):
+                                shown["result_doc"] = parsed_res
+                        except (OSError, ValueError):
+                            pass
+                    # Parse unified diff into per-file sections for inline collapsible diff review
+                    patch_file = root / "changes.patch"
+                    if not (patch_file.is_file() and not patch_file.is_symlink()):
+                        saved_p = Path(cfg["home"]) / "diffs" / f"{jid}.patch"
+                        patch_file = saved_p if saved_p.is_file() and not saved_p.is_symlink() else None
+                    if patch_file is not None:
+                        try:
+                            raw_diff = patch_file.read_text(encoding="utf-8", errors="replace")[:_FILE_MAX]
+                            parsed_diff = fmt.parse_diff_files(raw_diff)
+                            if parsed_diff:
+                                shown["diff_files"] = parsed_diff
+                        except OSError:
+                            pass
                 if shown["job"].get("spec", {}).get("after_any"):  # a swarm judge: each run's diff size
                     shown["swarm_stats"] = _swarm_stats(cfg, shown["job"])
                 if shown["job"].get("spec", {}).get("prior"):
@@ -1581,6 +1613,10 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         if path == "/again":
                             made = _again(cfg, _value(fields, "job"), "")[0]
                         code, output = _call(cfg, _action(cfg, path, fields))
+                        if path == "/job/fork" and code == 0:
+                            m = re.search(r"->\s+([a-z0-9][a-z0-9._-]{0,62})\b", output)
+                            if m:
+                                made = m.group(1)
                 except (OSError, ValueError, contract.ContractError) as error:
                     code, output = 1, f"rh: {error}"
                 if code == 0 and path == "/setup":
@@ -1590,7 +1626,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 last_result = _result(code, output, _say(path, fields, code == 0, made, cfg.get("swarm")))
                 if loop and code == 0 and path != "/tick":
                     loop.nudge()
-                if path in ("/job", "/again"):
+                if path in ("/job", "/again", "/job/fork"):
                     # A new job opens in its own pane; a refused one goes back to the form, filled in as it was sent.
                     if path == "/job":
                         try:
@@ -1598,7 +1634,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         except ValueError:
                             draft = None
                         back = f"/job/{made}" if code == 0 else "/new"
-                    elif code == 0:
+                    elif code == 0 and made:
                         back = f"/job/{made}"
             self.reply(303, location=back + "?" + query if back != "/" else page_path)
 

@@ -17,7 +17,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-from rh import hierarchy
+from rh import format as fmt, hierarchy
 
 # The look and the client ship beside this module; rh serve sends the fonts from rh/web/fonts (see FONTS).
 _WEB = Path(__file__).with_name("web")
@@ -110,14 +110,17 @@ _WHY = ((r"web route", "Cloud jobs here are set to start by hand (cloud.route is
         (r"(launch outcome unknown|supervisor restarted mid-launch).*",
          "Starting it from here gave no clear answer, so a task may already exist. Look in Codex before starting "
          "another."))
-_KEYS = (("⌘K / Ctrl K", "Jump to a job, a page or an action"), ("j / ↓", "Next row"), ("k / ↑", "Previous row"),
+_KEYS = (("⌘K / Ctrl K", "Jump to a job, a page or an action"), ("/", "Filter jobs or inbox"),
+         ("j / ↓", "Next row"), ("k / ↑", "Previous row"), ("[ / ]", "Jump between diff files and sections"),
          ("Enter", "Open it"), ("n", "New job"), ("i", "Open the Inbox"), ("r", "Answer or mark done"),
          ("a", "Link a Codex task"), ("h", "Paste a patch"), ("u", "Resume"), ("s", "Pause"),
-         ("c", "Cancel a job that has not started"), ("l", "Save a result to a branch"), ("y", "Copy the answer"),
+         ("c", "Cancel a job that has not started"), ("x", "Kill a running local job"),
+         ("l", "Save a result to a branch"), ("y", "Copy the answer"),
          ("w", "Swarm again"), ("t", "Check now"), ("⌘ / Ctrl Enter", "Send the form you are typing in"),
          ("Esc", "Close or leave a field"), ("?", "This sheet"))
 # What the palette can press on a page, by the key that already does it there.
 _PRESS = (("t", "Check now", "the harness, once"), ("u", "Resume", "lift the app's pause"),
+          ("x", "Kill job", "terminate a running local process"),
           ("s", "Pause this job", "nothing new starts for it"), ("c", "Cancel this job", "before it starts"),
           ("a", "Link the Codex task", "paste the task link"), ("h", "Paste the patch", "from the Codex web view"),
           ("r", "Answer or mark done", "what this page asks"), ("l", "Save to a branch", "the finished result"),
@@ -1121,7 +1124,9 @@ class _Job:
         link = (f'<a class="item" href="{_url(ctx, "/job/" + self.id)}" data-nav>{cells}</a>' if ctx["live"]
                 else f'<div class="item">{cells}</div>')
         do = f'<span class="do">{act}</span>' if act else ""
-        return _row(f"job:{self.id}", link + do, attrs=f' data-where="{_text(self.place)}" data-tone="{self.tone}"')
+        pill = fmt.status_pill("env" if self.native else self.state)
+        return _row(f"job:{self.id}", link + do,
+                    attrs=f' data-where="{_text(self.place)}" data-tone="{self.tone}" data-pill="{pill}"')
 
 
 def _need_row(ctx, key, ask, detail, when, cli, job=None, title=None, status=""):
@@ -1317,6 +1322,26 @@ def _cancel(ctx, jid, stalled=False):
             "It will not start. You can run it again later.")
     return _popover(ctx, "/job/cancel", [("job", jid)], "Cancel job", "c", _field("Why?", "reason", required=True),
                     "Cancel job", "quiet danger", note)
+
+
+def _kill(ctx, jid, pid=None):
+    who = f"process group pid {pid}" if pid else "the running local process"
+    note = f"Sends SIGTERM (then SIGKILL) to {who} and records a cancelled receipt. In-flight edits cannot be undone."
+    return _popover(ctx, "/job/kill", [("job", jid)], "Kill job", "x",
+                    _field("Reason (optional)", "reason", placeholder="Stopped from the app"),
+                    "Confirm kill", "quiet danger", note)
+
+
+def _fork(ctx, jid):
+    note = "Creates an independent linked run branched from this job, carrying its prior context."
+    return _popover(ctx, "/job/fork", [("job", jid)], "Fork", "",
+                    _field("What should change? (optional)", "changed", placeholder="Try another approach"),
+                    "Create fork", "quiet", note)
+
+
+def _pill(state):
+    p = fmt.status_pill(state)
+    return f'<span class="pill pill-{p}">{p}</span>'
 
 
 def _resume(ctx, stop, lead, what, fields):
@@ -1589,7 +1614,13 @@ def _lane(jobs, stop_rows, ctx, here=None):
     if here:
         mark = f'data-key="job:{_text(here)}"'
         listed = listed.replace(mark, mark + ' aria-current="page"', 1)
-    return f'<section class="jobs lane" aria-label="Jobs"><div class="list">{listed}</div></section>'
+    filt = ('<div class="lane-filter"><input type="search" class="lane-q" data-lane-filter '
+            'placeholder="Filter (/)" aria-label="Filter jobs" autocomplete="off" spellcheck="false">'
+            '<span class="lane-match mono" data-lane-count hidden></span>'
+            '<button type="button" class="lane-clear" data-lane-clear hidden>Clear</button></div>'
+            '<p class="empty lane-empty" data-lane-empty hidden>No matching jobs.</p>'
+            if ctx["live"] else "")
+    return f'<section class="jobs lane" aria-label="Jobs">{filt}<div class="list">{listed}</div></section>'
 
 
 def _coord(view, ctx, jobs):
@@ -2080,7 +2111,7 @@ def _home(jobs, stop_rows, loose_cards, view, ctx, feedback, heading=""):
             f'<div class="dock">{strip}</div></div>')
 
 
-def _event(ev, now, kind):
+def _event(ev, now, kind, prev_ts=None):
     """One line of what happened to the job, in plain words, or None for a line that says nothing new."""
     what, data = str(ev.get("kind", "")), ev.get("data") if isinstance(ev.get("data"), dict) else {}
     tone = "neutral"
@@ -2106,6 +2137,13 @@ def _event(ev, now, kind):
         tone = "neutral" if tone == "live" and to != "running" else tone
     elif what == "job-added":
         text = f"Added to run {_PLACES.get(data.get('kind', ''), 'on ' + _platform(data.get('kind', '')))}"
+    elif what == "hook":
+        ev_name = data.get("event", "hook")
+        h_name = data.get("hook", "")
+        ok = data.get("ok", True)
+        note = data.get("reason") or data.get("note") or ("ok" if ok else f"exit {data.get('exit')}")
+        text = f"Hook {ev_name}" + (f" ({h_name})" if h_name else "") + f": {note}"
+        tone = "good" if ok else "warn"
     elif what == "inbox":
         text, tone = f"Asked you: {_sentence(_ask_line({**data, 'job': ev.get('job')})[0])}", "warn"
     elif what == "harvested":
@@ -2119,7 +2157,10 @@ def _event(ev, now, kind):
     else:
         extra = ", ".join(f"{k} {v}" for k, v in sorted(data.items()) if isinstance(v, (str, int, float)))[:200]
         text = _sentence(what.replace("-", " ")) + (f": {extra}" if extra else "")
-    when = f'<span class="when-c mono">{_clock(ev["ts"], now)}</span>' if _number(ev.get("ts")) else "<span></span>"
+    delta = ""
+    if _number(ev.get("ts")) and _number(prev_ts) and ev["ts"] - prev_ts >= 1:
+        delta = f' <span class="ev-delta mono">+{_text(fmt.format_duration(ev["ts"] - prev_ts))}</span>'
+    when = f'<span class="when-c mono">{_clock(ev["ts"], now)}{delta}</span>' if _number(ev.get("ts")) else "<span></span>"
     inner = f'{_dot(tone)}<p>{_text(text)}</p>{when}'
     return text, _row(f"ev:{ev.get('seq', '')}", inner, attrs=f' data-tone="{tone}"')
 
@@ -2184,18 +2225,22 @@ def _receipt(ctx, opened, job, spec, finished, lead):
             stamp.append(f"model {receipt['model_served']}")
         if receipt.get("diff_sha256"):
             stamp.append(f"diff {str(receipt['diff_sha256'])[:12]}")
+        usage = fmt.format_usage(receipt)
+        if usage:
+            stamp.append(usage)
         stamp.append(jid)
         parts.append(f'<p class="stamp mono">{_SEP_HTML.join(_text(s) for s in stamp)}</p>')
     if ctx["live"] and state == "done" and spec.get("kind") == "codex-cloud":
-        parts.append(_acts([_button(ctx, "/land", [("job", jid)], "Save to branch", "l", "primary" if lead else "",
-                                    "Save to branch")]))
+        note = f"Commits staged changes locally on branch cloud/{jid}. Never pushes."
+        parts.append(_acts([_popover(ctx, "/land", [("job", jid)], "Save to branch", "l", "",
+                                     "Confirm save to branch", "primary" if lead else "", note)]))
     if not parts:
         parts.append('<p class="soft">Its checks and the files it makes show here.</p>')
     body = f'<h2>{"Receipt" if finished else "Receipt, so far"}</h2>' + "".join(parts)
     return _region("j-receipt", body, "section")
 
 
-def _props(ctx, job, spec, entry, view):
+def _props(ctx, job, spec, entry, view, opened=None):
     """The right side's properties: what the job is, where and when it runs, and what it was asked to do."""
     now, kind = ctx["now"], job.get("kind") or spec.get("kind", "")
     shown = "env" if entry.native else job.get("state")
@@ -2204,6 +2249,8 @@ def _props(ctx, job, spec, entry, view):
             ("State", f'{_ring(shown, kind=kind)}<span>{_text(word)}</span>'),
             ("Runs on", f'{_ic({"local-shell": "mac", "gpt-chat": "chat"}.get(kind, "cloud"), True)}'
                         f'<span>{_text(_platform(kind))}</span>')]
+    if spec.get("permission_mode"):
+        rows.append(("Permission", f'<span class="mono">{_text(spec["permission_mode"])}</span>'))
     seat = str(spec.get("seat") or "")
     if seat:
         card = next((s for s in view.get("seats", []) if isinstance(s, dict) and s.get("name") == seat), {})
@@ -2213,10 +2260,26 @@ def _props(ctx, job, spec, entry, view):
         if _number(job.get(key)) and not (key == "updated" and entry.where != "recent"):
             rows.append(("Finished" if key == "updated" else label,
                          f'<span class="num">{_clock(job[key], now)}</span>', "prop-time"))
-    if spec.get("prior"):
+    parent_id = str(job.get("parent_id") or "")
+    if parent_id:
+        rel = "Forked from" if job.get("relation") == "fork" else "Resumed from" if job.get("relation") == "resume" else "Parent"
+        plink = (f'<a class="mono" href="{_url(ctx, "/job/" + parent_id)}" data-nav>{_text(parent_id)}</a>'
+                 if ctx["live"] else f'<span class="mono">{_text(parent_id)}</span>')
+        rows.append((rel, plink))
+    elif spec.get("prior"):
         prior = _text(spec["prior"])
         rows.append(("Runs again after", f'<a class="mono" href="{_url(ctx, "/job/" + str(spec["prior"]))}" data-nav>'
                                          f'{prior}</a>' if ctx["live"] else f'<span class="mono">{prior}</span>'))
+    kids = opened.get("children") if isinstance(opened, dict) and isinstance(opened.get("children"), list) else []
+    if kids:
+        klinks = ", ".join(
+            f'<a class="mono" href="{_url(ctx, "/job/" + str(k))}" data-nav>{_text(k)}</a>' if ctx["live"]
+            else f'<span class="mono">{_text(k)}</span>' for k in kids)
+        rows.append(("Derived runs", klinks))
+    rec = opened.get("receipt") if isinstance(opened, dict) and isinstance(opened.get("receipt"), dict) else {}
+    usage = fmt.format_usage(rec)
+    if usage:
+        rows.append(("Usage", f'<span class="mono">{_text(usage)}</span>'))
     if spec.get("changed") and spec.get("prior"):
         rows.append(("Changed", f"<span>{_text(spec['changed'])}</span>"))
     if spec.get("command"):
@@ -2255,13 +2318,14 @@ def _stops(ctx, entry):
     return _region("j-stops", '<h2>Pauses and stops</h2>' + "".join(parts), "section")
 
 
-def _job_head(title, kind, tip=""):
+def _job_head(title, kind, tip="", state=None):
     """A compact, persistent title, named as the sidebar names the job (its id when another listed job shares its
     name, with the name on hover), and its worker crumb."""
     tip = f' title="{_text(tip)}"' if tip else ""
+    pill = f' {_pill(state)}' if state else ""
     body = ('<div class="jd-head-in">'
             f'<h1 tabindex="-1" data-clear{tip}>{_text(title)}</h1>'
-            f'<p class="job-worker" data-clear>{_SEP_HTML}<span>{_text(_platform(kind))}</span></p></div>')
+            f'<p class="job-worker" data-clear>{_SEP_HTML}<span>{_text(_platform(kind))}</span>{pill}</p></div>')
     return _region("j-head", body, "section", "jd-head")
 
 
@@ -2459,6 +2523,70 @@ def _team_card(ctx, jid):
     return _region("j-team", body, "section", "out s-j-team", ' aria-label="Swarm team"')
 
 
+def _result_doc_card(ctx, jid, doc, pinned_sha):
+    """Structured RESULT.json card: state pill, pinned-head verification, checks, outputs, and verbatim refusals."""
+    if not isinstance(doc, dict):
+        return ""
+    rstate = str(doc.get("state") or "")
+    head = str(doc.get("head") or "")
+    head_badge = ""
+    if head and pinned_sha:
+        ok = head == pinned_sha
+        head_badge = (f'<span class="mono {"ok" if ok else "bad"}">'
+                      f'{"Pinned head matches" if ok else "Pinned head mismatch"} ({_text(head[:7])})</span>')
+    elif head:
+        head_badge = f'<span class="mono">{_text(head[:7])}</span>'
+    parts = [f'<div class="head"><h2>RESULT.json</h2>{_pill(rstate)}{head_badge}</div>']
+    if doc.get("summary"):
+        parts.append(f'<p class="res-sum">{_text(doc["summary"])}</p>')
+    refusals = doc.get("refusals") if isinstance(doc.get("refusals"), list) else []
+    if refusals:
+        items = "".join(f'<li>{_text(r)}</li>' for r in refusals if str(r).strip())
+        if items:
+            parts.append(f'<div class="refusal-box" role="alert"><b>Refusals</b><ul>{items}</ul></div>')
+    checks = doc.get("checks") if isinstance(doc.get("checks"), list) else []
+    if checks:
+        rows = []
+        for c in checks:
+            if not isinstance(c, dict):
+                continue
+            code = c.get("exit")
+            ok = code == 0
+            rows.append(f'<li class="chk"><span class="{"ok" if ok else "bad"}" aria-hidden="true">'
+                        f'{"✓" if ok else "✕"}</span><code>{_text(c.get("cmd", ""))}</code>'
+                        f'<span class="exit mono">exit {_text(code)}</span></li>')
+        if rows:
+            parts.append(f'<ul>{"".join(rows)}</ul>')
+    outputs = doc.get("outputs") if isinstance(doc.get("outputs"), list) else []
+    if outputs:
+        olinks = ", ".join(f'<code>{_text(o)}</code>' for o in outputs[:20])
+        parts.append(f'<p class="soft">Outputs: {olinks}</p>')
+    return _region("j-result-doc", "".join(parts), "section", "result-card", ' aria-label="RESULT.json" data-jump')
+
+
+def _diff_viewer(diff_files):
+    """Per-file collapsible inline diff viewer with +add/-del stats and [ / ] jump markers."""
+    if not isinstance(diff_files, list) or not diff_files:
+        return ""
+    tot_a = sum(int(f.get("added") or 0) for f in diff_files)
+    tot_d = sum(int(f.get("deleted") or 0) for f in diff_files)
+    blocks = []
+    for f in diff_files:
+        path = str(f.get("path") or "")
+        a, d = int(f.get("added") or 0), int(f.get("deleted") or 0)
+        stat = '<span class="mono soft">binary</span>' if f.get("binary") else (
+            f'<span class="mono"><span class="da">+{a}</span> <span class="dd">-{d}</span></span>')
+        trunc = '<p class="soft">Diff truncated inline; open raw patch to view all lines.</p>' if f.get("truncated") else ""
+        body = ('<p class="soft">Binary file changed.</p>' if f.get("binary")
+                else f'<pre class="peek diff" tabindex="0">{_peek_html(path + ".patch", str(f.get("body") or ""), whole=not f.get("truncated"))}</pre>{trunc}')
+        open_attr = " open" if len(diff_files) <= 4 else ""
+        blocks.append(f'<details class="diff-file" data-jump{open_attr}><summary><span class="mono">{_text(path)}</span>'
+                      f'{stat}</summary>{body}</details>')
+    head = (f'<div class="head"><h2>Changes ({len(diff_files)} {"file" if len(diff_files) == 1 else "files"})</h2>'
+            f'<span class="mono"><span class="da">+{tot_a}</span> <span class="dd">-{tot_d}</span></span></div>')
+    return _region("j-diff", head + "".join(blocks), "section", "diff-viewer", ' aria-label="Inline diff"')
+
+
 def _job_pane(opened, jobs, ctx, feedback, view):
     """A job's page: the work on the left (what it was asked, what it needs from you, its output, and Run again), and
     its properties, receipt, pauses and stops, and timeline on the right."""
@@ -2491,10 +2619,15 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     acts = []
     if ctx["live"] and not finished and not entry.mine:
         acts.append(_pause(ctx, jid))
+    if ctx["live"] and state in ("running", "stalled", "collecting") and (job.get("route") == "local-shell" or kind == "local-shell"):
+        acts.append(_kill(ctx, jid, job.get("external_id")))
     if ctx["live"] and state in (*_PRE, "stalled") and not finished:  # the states rh job cancel accepts
         acts.append(_cancel(ctx, jid, stalled=state == "stalled"))
+    if ctx["live"] and finished:
+        acts.append(_fork(ctx, jid))
     named = entry.label if entry.label != entry.title else (_lead(spec)[0] or jid)  # as the sidebar names it
-    head = _job_head(jid, kind, entry.label) if entry.dup else _job_head(named, kind)
+    head_state = "env" if entry.native else state
+    head = _job_head(jid, kind, entry.label, state=head_state) if entry.dup else _job_head(named, kind, state=head_state)
     work = []
     if feedback:
         work.append(feedback)
@@ -2727,6 +2860,12 @@ def _job_pane(opened, jobs, ctx, feedback, view):
                              f'{copy}</span>{details}</li>')
         work.append(_region("session-files", '<ul class="session-files">' + "".join(file_rows) + '</ul>',
                             "section", "session-file-list", ' aria-label="Files produced"'))
+    res_card = _result_doc_card(ctx, jid, opened.get("result_doc"), job.get("pinned_sha"))
+    if res_card:
+        work.append(res_card)
+    diff_card = _diff_viewer(opened.get("diff_files"))
+    if diff_card:
+        work.append(diff_card)
     # A done job that gave no answer made its output: its last lines show open, as a failed one's do.
     answered = any(isinstance(opened.get(k), str) and opened[k].strip() for k in ("answer", "reply"))
     card = bool(log) and (failed or (finished and state == "done" and not answered))
@@ -2809,15 +2948,17 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     dock = (_region(dock_region, dock_content, "section", "jd-compose session-dock", f' aria-label="{dock_label}"')
             if dock_content else "")
     dock = f'<div class="jd-dock">{dock}</div>' if dock else ""
-    lines, seen = [], None
+    lines, seen, prev_ts = [], None, None
     for ev in [e for e in opened.get("events", []) if isinstance(e, dict)][-60:]:
-        made = _event(ev, now, kind)
+        made = _event(ev, now, kind, prev_ts=prev_ts)
         if made and made[0] != seen:
             seen = made[0]
             lines.append(made[1])
+            if _number(ev.get("ts")):
+                prev_ts = ev["ts"]
     # Before it starts, its checks are its Done when and Command in the properties, so there is no receipt yet.
     started = finished or state not in _PRE
-    side = [_props(ctx, job, spec, entry, view),
+    side = [_props(ctx, job, spec, entry, view, opened=opened),
             _receipt(ctx, opened, job, spec, finished, lead and finished) if started else "", _stops(ctx, entry)]
     if lines:
         side.append(_section("j-timeline", "Timeline", _rows(lines, "rows timeline")))
@@ -3582,7 +3723,10 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
         keys = "".join(f"<dt><kbd>{k}</kbd></dt><dd>{v}</dd>" for k, v in _KEYS)
         extra = (_settings(ctx, preset, tint, theme) + '<div class="toasts" aria-live="polite"></div>'
                  '<dialog id="keys" aria-label="Keyboard shortcuts">'
-                 f'<p class="title" tabindex="-1" autofocus>Keyboard</p><dl>{keys}</dl>'
+                 '<p class="title" tabindex="-1" autofocus>Keyboard</p>'
+                 '<input type="search" class="keys-q" data-keys-filter placeholder="Filter shortcuts" '
+                 'aria-label="Filter keyboard shortcuts" autocomplete="off" spellcheck="false">'
+                 f'<dl>{keys}</dl><p class="keys-empty soft" data-keys-empty hidden>No matching shortcuts.</p>'
                  f'<div class="foot"><a href="{_url(ctx, "/actions")}">Every action as a plain form</a>'
                  '<form method="dialog"><button class="btn">Close</button></form></div></dialog>\n'
                  + _palette(jobs, ctx, set(re.findall(r'data-k="([a-z])"', pane + side))) + "\n")

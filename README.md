@@ -19,15 +19,17 @@
 
 I run a lot of agents: Codex in the cloud, Claude and Devin on my Mac, GPT Pro in the browser. Keeping track of who did what, and whether it actually worked, got messy fast. So I built this.
 
-You write a job, the harness sends it to an agent, and every job ends with one clear result and a receipt. A job only counts as **done** when it finished *and* its check passed on your own machine. A "PASS" from the agent doesn't count.
+You write a job, the harness sends it to an agent, and every job ends with one clear result and a receipt. If a job has an `accept` check, it counts as **done** only when that check passes on your own machine; a "PASS" from the agent doesn't count. The check is optional: a job without one is done when its command exits 0 or the cloud task reports done, and a GPT Pro job is done as soon as you save its reply.
 
 It's plain Python, standard library only. There's a local web app and a CLI, and they share one SQLite file.
 
 ## get it
 
-**Mac app:** grab the `.dmg` from [releases](https://github.com/anon5376/research-harness/releases/latest), drag it to Applications, done.
+**Mac app:** grab the `.dmg` from [releases](https://github.com/anon5376/research-harness/releases/latest) and drag it to Applications.
 
-> It's ad-hoc signed, not notarized, so macOS will block it the first time. Go to **System Settings → Privacy & Security** and hit **Open Anyway**. One time only.
+> It's ad-hoc signed, not notarized. Expect macOS to block it the first time; **System Settings → Privacy & Security → Open Anyway** should let it run. That path hasn't been tested on an installed copy.
+
+CI checks only that the app starts its local server and answers a token request (`--smoke`); it does not open the window.
 
 **From source** (any OS, Python 3.11+):
 
@@ -36,6 +38,8 @@ git clone https://github.com/anon5376/research-harness
 cd research-harness
 bin/rh serve    # opens the app on 127.0.0.1, token-protected
 ```
+
+On Windows, run `python -I bin/rh serve` (and `python -I bin/rh ...` for every command below).
 
 ## what it does
 
@@ -46,7 +50,7 @@ bin/rh serve    # opens the app on 127.0.0.1, token-protected
 - **one supervisor, one ledger.** One loop launches everything and owns stop and pause. Every job, event and receipt lands in one SQLite file, and `rh status` shows the whole picture.
 - **clear endings.** Every job ends as exactly one of `done`, `failed`, `blocked`, `capacity`, `truncated`, `aborted`, `no_result` or `cancelled`, with a receipt.
 - **an inbox for you.** Anything only a human should do goes to `rh inbox` with the exact step.
-- **it improves itself.** `rh improve` sends an agent to improve this repo, one change per round. A change is kept on a local branch `improve/<job>` only if the tests and the privacy scan pass.
+- **it improves itself.** `rh improve` sends an agent to improve this repo, one change per round. A change is kept on a local branch `improve/<job>` only if the tests and the privacy scan pass. Each round is a paid agent run.
 
 <div align="center">
 <img src="docs/img/swarm.png" alt="A finished swarm: two runs, SWE-2 Max and SWE-2 Flash, with the judge's pick marked Kept and its reasoning below" width="860">
@@ -55,7 +59,7 @@ bin/rh serve    # opens the app on 127.0.0.1, token-protected
 
 ## what it never does
 
-The harness never pushes, publishes, deploys, signs in anywhere or spends money on its own. If a job's brief, command or check mentions one of those, preflight holds the job and puts the step in your inbox. It matches phrases, so treat it as a guard rail, not a guarantee.
+The harness never pushes, publishes, deploys, signs in anywhere or spends money on its own. If a job's brief, command or check mentions one of those, preflight holds the job and puts the step in your inbox. It matches phrases, so treat it as a guard rail, not a guarantee. Two things run on your say-so without that guard: hooks in `$RH_HOME/hooks.toml` run their commands on your machine, and routes that call a model API (API models on the Chat page, `rh improve`'s Fusion model) can bill your account.
 
 Heads up: cloud jobs send their brief and your repo's content to Codex cloud and use that account's capacity.
 
@@ -66,14 +70,15 @@ bin/rh serve                     # the app in your browser; it runs the supervis
 bin/rh job add jobs/probe.toml   # add a job (a TOML contract); preflight checks it on the next tick
 bin/rh status                    # live and waiting jobs, the last ten finished, stops, inbox
 bin/rh inbox                     # stuff only you can do
-bin/rh job cancel <job> --reason TEXT
+bin/rh job cancel <job> --reason TEXT   # records the cancel; does not stop a running process
+bin/rh job kill <job> --reason TEXT     # signals a local job's process group; cannot always confirm it exited
 bin/rh supervise                 # the check loop on its own, one per $RH_HOME
 bin/rh land <job>                # commit a done cloud job's diff on branch cloud/<job> (never pushes)
 bin/rh chat reply <job> <file>   # paste ChatGPT's reply into a GPT Pro job
 bin/rh mcp --tunnel              # let GPT Pro in ChatGPT read jobs and committed files (docs/gpt-pro-mcp.md)
 bin/rh improve                   # let an agent improve this repo, kept on local branches
 bin/rh lease run --what build -- make   # heavy local steps take turns
-bin/rh doctor                    # is everything the harness needs healthy?
+bin/rh doctor                    # health report; exit 0 does not mean setup is complete
 ```
 
 A job looks like this:

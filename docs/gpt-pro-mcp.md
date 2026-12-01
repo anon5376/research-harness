@@ -16,11 +16,11 @@ and serves its health check on a random loopback port only.
 
 | tool | what it does | kind |
 |---|---|---|
-| `list_jobs` | GPT Pro jobs waiting for an answer | read |
+| `list_jobs` | GPT Pro jobs waiting for an answer (first 200) | read |
 | `get_job` | one waiting job's full brief, word for word | read |
-| `list_files` | the repo's files as committed at `HEAD` | read |
+| `list_files` | the repo's files as committed at `HEAD`, up to 2,000 paths per call | read |
 | `read_file` | one committed file, in 200,000-character pages | read |
-| `submit_reply` | saves the answer and ends the job `done` | write |
+| `submit_reply` | saves the answer and ends the job `done`; no check runs on it | write |
 
 Files are read from git's own copy at `HEAD`, so uncommitted edits, ignored files like `.env`, and anything a
 committed symlink points at never leave the machine. Commit what GPT Pro should see before you ask it.

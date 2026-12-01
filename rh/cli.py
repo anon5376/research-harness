@@ -31,20 +31,20 @@ def main(argv=None):
     a = js.add_parser("add", help="add a job from a TOML contract")
     a.add_argument("file", type=Path)
     a.add_argument("--sha", help="cloud jobs: commit to pin (default: HEAD of the repo)")
-    s = js.add_parser("show", help="one job with its events and receipt")
+    s = js.add_parser("show", help="one job with its receipt and first 200 events")
     s.add_argument("id")
-    c = js.add_parser("cancel", help="cancel a job that has not started, or a stalled one")
+    c = js.add_parser("cancel", help="cancel a job that has not started, or a stalled one; does not stop a running process")
     c.add_argument("id")
     c.add_argument("--reason", required=True)
-    k = js.add_parser("kill", help="terminate a running local job and record a cancelled receipt")
+    k = js.add_parser("kill", help="signal a running local job's process group and record a cancelled receipt; exit is not always confirmed")
     k.add_argument("id")
     k.add_argument("--reason", required=True)
-    for rel_cmd, rel_help in (("fork", "branch an independent continuation from an existing job"),
+    for rel_cmd, rel_help in (("fork", "copy a job's spec into a new job; an existing --prior is kept"),
                               ("resume", "continue a stopped, blocked or finished job with preserved context")):
         f = js.add_parser(rel_cmd, help=rel_help)
         f.add_argument("id")
         f.add_argument("--id", dest="new_id", help="new job id (default: derived from parent id)")
-        f.add_argument("--changed", default="", help="what changed or the follow-up instruction")
+        f.add_argument("--changed", default="", help="note recorded on the new job (metadata only; not sent to the agent)")
 
     lg = sub.add_parser("logs", help="print or stream a job's output and lifecycle events")
     lg.add_argument("id")
@@ -131,7 +131,7 @@ def main(argv=None):
     es = p.add_subparsers(dest="env_cmd", required=True)
     es.add_parser("spec", help="print what the operator enters to create the environment")
 
-    sub.add_parser("doctor", help="health of every surface the harness depends on")
+    sub.add_parser("doctor", help="health report; can exit 0 with git origin, cloud env, Devin or notify unset")
 
     p = sub.add_parser("lease", help="heavy-step lease")
     ls = p.add_subparsers(dest="lease_cmd", required=True)
@@ -152,7 +152,7 @@ def main(argv=None):
     cps.add_parser("show")
 
     p = sub.add_parser("improve", help="send a coding agent to improve this repository; keep tested patches on "
-                                       "local branches improve/<job> (never pushes)")
+                                       "local branches improve/<job> (never pushes); each round is a paid agent run")
     p.add_argument("--rounds", type=int, default=1, help="rounds to run, one job each (1 to 5)")
     p.add_argument("--model", default=None, help="a Devin model from policy.toml (default: the Fusion model)")
     p.add_argument("--focus", default="", help="what to look at first, in a sentence")

@@ -85,6 +85,16 @@ class Ledger:
                 except sqlite3.OperationalError:
                     if col not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
                         raise
+        # Older "Run again" revisions recorded their local parent only in the contract.
+        if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            with self._tx():
+                rows = self.db.execute("SELECT id, spec FROM jobs WHERE parent_id='' AND revision>1")
+                for row in rows:
+                    prior = self._revision_parent(json.loads(row["spec"]))
+                    if prior:
+                        self.db.execute("UPDATE jobs SET parent_id=?, relation=coalesce(nullif(relation,''),'revision')"
+                                        " WHERE id=?", (prior, row["id"]))
+                self.db.execute("PRAGMA user_version=1")
 
     def close(self):
         self.db.close()
@@ -96,11 +106,22 @@ class Ledger:
         return _Tx(self.db)
 
     # jobs
+    def _revision_parent(self, spec):
+        prior = spec.get("prior")
+        if spec.get("revision", 1) > 1 and isinstance(prior, str) and prior and prior != spec["id"]:
+            if self.db.execute("SELECT 1 FROM jobs WHERE id=?", (prior,)).fetchone():
+                return prior
+        return ""
+
     def add_job(self, spec, pinned_sha=None, parent_id="", relation=""):
         now = self.clock()
         with self._tx():
             if self.db.execute("SELECT 1 FROM jobs WHERE id=?", (spec["id"],)).fetchone():
                 raise LedgerError(f"job {spec['id']} already exists; a new attempt needs a new revision id")
+            if not parent_id:
+                parent_id = self._revision_parent(spec)
+                if parent_id:
+                    relation = relation or "revision"
             self.db.execute(
                 "INSERT INTO jobs(id, kind, state, spec, revision, write_root, pinned_sha, created, updated, parent_id, relation)"
                 " VALUES(?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)",

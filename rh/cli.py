@@ -110,13 +110,16 @@ def main(argv=None):
     c.add_argument("id")
     c.add_argument("task_id", nargs="?")
 
-    p = sub.add_parser("chat", help="prompts and replies for GPT Pro jobs handed to a person")
+    p = sub.add_parser("chat", help="import dashboard chats or hand GPT Pro jobs to a person")
     cs = p.add_subparsers(dest="chat_cmd", required=True)
     c = cs.add_parser("prompt", help="print the brief to paste into ChatGPT")
     c.add_argument("id")
     c = cs.add_parser("reply", help="save ChatGPT's reply as the job's result")
     c.add_argument("id")
     c.add_argument("file", help="a UTF-8 reply file, or - for stdin")
+    c = cs.add_parser("import", help="copy saved transcript text into the dashboard's Chat page")
+    c.add_argument("source", choices=("v01", "t3"), help="v0.1 workspace.sqlite or t3 thread show --json")
+    c.add_argument("files", type=Path, nargs="+", help="local snapshot files")
 
     p = sub.add_parser("mcp", help="MCP server over stdio so GPT Pro in ChatGPT can read and answer gpt-chat jobs; "
                        "run it through OpenAI's tunnel-client (docs/gpt-pro-mcp.md)")
@@ -339,7 +342,11 @@ def cmd_logs(args, cfg):
 
 def cmd_chat(args, cfg):
     led = _ledger(cfg)
-    if args.chat_cmd == "prompt":
+    if args.chat_cmd == "import":
+        from rh.history import import_files
+        added, existing = import_files(led, args.source, args.files)
+        print(f"Imported {added} conversations. Already present: {existing}.")
+    elif args.chat_cmd == "prompt":
         job = led.job(args.id)
         if job is None:
             raise ValueError(f"no job {args.id}")

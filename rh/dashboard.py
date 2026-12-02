@@ -1603,8 +1603,9 @@ def _job_list(jobs, stop_rows, ctx):
         items = groups[key]  # a group shows all its rows, so its head counts nothing; the Inbox badge is the one count
         out.append(_section(f"g-{key}", heading, _rows(items), "", "group", hidden=not items, h="h3"))
     none = not jobs and not stop_rows
+    hint = " Describe one under New job and press the arrow. Sign in to the selected agent's CLI first."
     empty = (f'<p class="empty no-jobs" data-region="no-jobs" data-sig="{_sig(none)}"{"" if none else " hidden"}>'
-             '<b>No jobs yet.</b></p>')
+             f'<b>No jobs yet.</b>{hint if ctx["can_add"] else ""}</p>')
     return empty + "".join(out)
 
 
@@ -2370,13 +2371,16 @@ def short_cmd(spec, cmd):
     return cmd
 
 
-def _fail_banner(state, spec, bad):
+def _fail_banner(state, spec, bad, detail=None):
     """What failed, as the job page and the Inbox both say it: the sentence, then the command with its exit code."""
     what = "The done-when check" if spec.get("accept") and bad[0] == str(spec["accept"]) else "The command"
     found = _found(bad[0], bad[1])
     # an exit code says itself: "The command exited with code 1"
     sentence = (f"{what} exited with code {bad[1]}" if what == "The command" and found == f"it exited with code {bad[1]}"
                 else f"{what} failed: {found}")
+    prefix = f"command exited {bad[1]}. "
+    if what == "The command" and detail and detail.startswith(prefix):
+        sentence += ". " + detail.removeprefix(prefix)
     return (f'<p class="fail-k">{_ring(state)}{_text(sentence)}</p>'
             f'<p class="fail-c"><code>{_text(short_cmd(spec, bad[0]))}</code><span class="exit mono">exit {_text(bad[1])}</span></p>')
 
@@ -2641,7 +2645,7 @@ def _job_pane(opened, jobs, ctx, feedback, view):
                  f'<a class="mono" href="{_url(ctx, "/job/" + j.id)}" data-nav>{_text(j.id)}</a>' for j in runs]
         others = f'<p class="fail-runs">Failed the same way {len(runs)} times: {_SEP_HTML.join(named)}</p>'
     if failed and (bad or others):
-        said_fail = _fail_banner(state, spec, bad) if bad else ""
+        said_fail = _fail_banner(state, spec, bad, receipt.get("detail")) if bad else ""
         work.append(_region("j-fail", said_fail + others, "section", "s-j-fail", ' aria-label="What failed"'))
     # The chat: each earlier run as what was asked and what the agent answered, then what this run asks.
     thread = opened.get("thread") if isinstance(opened.get("thread"), list) else []
@@ -3051,7 +3055,7 @@ def _ib_job(ctx, entry, view):
                if tail else "")
     # a failed check reads as on the job's page: the sentence, the command and its exit code
     check = (view.get("fails") or {}).get(job.id)
-    said = (_fail_banner(job.state, {"accept": check[2]}, check[:2])
+    said = (_fail_banner(job.state, {"accept": check[2]}, check[:2], job.row.get("detail"))
             if bad and isinstance(check, list) and len(check) == 3 else
             f'<p class="q-fail-k">{_ring(job.state, "red" if bad else "amber", job.kind)}'
             f'<span>{job.headline_html(runs)}</span></p>')

@@ -142,6 +142,23 @@ def saved_patch(home, job_id):
     return Path(home) / "diffs" / f"{job_id}.patch"
 
 
+_AUTH_ERRORS = ("missing bearer or basic authentication", "not signed in", "not logged in", "invalid api key",
+                "please run /login")
+_LOGIN = {"codex": "run `codex login`", "claude": "open `claude` and enter `/login`",
+          "devin": "run `devin auth login`"}
+
+
+def _sign_in_hint(command, log_tail):
+    """Give a sign-in step when a known local agent CLI reports an authentication error."""
+    if len(command) < 6 or Path(command[1]).name != "agent.py":
+        return ""
+    step = _LOGIN.get(command[2])
+    text = "\n".join(str(line) for line in log_tail).lower()
+    if not step or not any(mark in text for mark in _AUTH_ERRORS):
+        return ""
+    return f". Agent authentication failed. In a terminal, {step}, then run the job again."
+
+
 NO_RESULT = 66  # rh/agent.py exits with this when an agent ended cleanly with no answer and no changes
 
 
@@ -154,8 +171,12 @@ def collect_local(job, exit_code, cwd, log_tail=(), gate_runner=None):
         return "no_result", receipt(job, "local-shell", checks, detail="the agent ended with no answer and no changes",
                                     log_tail=list(log_tail), **usage)
     if exit_code != 0:
-        return "capacity" if exit_code == 75 else "failed", receipt(
-            job, "local-shell", checks, detail=_cut(f"command exited {exit_code}"), log_tail=list(log_tail), **usage)
+        state = "capacity" if exit_code == 75 else "failed"
+        detail = f"command exited {exit_code}"
+        if state == "failed":
+            detail += _sign_in_hint(spec["command"], log_tail)
+        return state, receipt(
+            job, "local-shell", checks, detail=_cut(detail), log_tail=list(log_tail), **usage)
     if spec.get("permission_mode") == "plan":
         patch = cwd / "changes.patch"
         if patch.is_file() and patch.stat().st_size > 0:

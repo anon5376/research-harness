@@ -55,12 +55,12 @@ def tail(run_dir, lines=5):
     return p.read_text(errors="replace", encoding="utf-8").splitlines()[-lines:] if p.is_file() else []
 
 
-def read_log(run_dir, tail_lines=None):
+def read_log(run_dir, tail_lines=None, *, keepends=False):
     """Return all lines (or the last `tail_lines`) from out.log."""
     p = Path(run_dir) / "out.log"
     if not p.is_file():
         return []
-    lines = p.read_text(errors="replace", encoding="utf-8").splitlines()
+    lines = p.read_text(errors="replace", encoding="utf-8").splitlines(keepends=keepends)
     return lines[-tail_lines:] if tail_lines and tail_lines > 0 else lines
 
 

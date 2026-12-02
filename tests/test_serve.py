@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -215,6 +216,109 @@ class ServeTest(unittest.TestCase):
         self.assertIn('<script src="/app.js" defer></script>', page)
         self.assertEqual(page.count("<nav"), 1)
 
+    def test_dashboard_revision_poll_skips_render_and_changes_after_job_update(self):
+        self.job("ready")
+        code, _, body = self.request("/revision")
+        self.assertEqual(code, 200)
+        revision = json.loads(body)["revision"]
+        self.assertIn(f'data-revision="{revision}"', self.request()[2])
+        with (patch.object(dashboard, "render", wraps=dashboard.render) as render,
+              patch.object(self.serve, "_meta", wraps=self.serve._meta) as history):
+            code, _, body = self.request("/revision")
+            self.assertEqual((code, json.loads(body)["revision"]), (200, revision))
+            history.assert_not_called()
+            render.assert_not_called()
+
+        with self.ledger() as led:
+            led.set_state("web-job", "launching", route="codex-cloud")
+        code, _, body = self.request("/revision")
+        self.assertEqual(code, 200)
+        updated = json.loads(body)["revision"]
+        self.assertNotEqual(revision, updated)
+        self.assertIn(f'data-revision="{updated}"', self.request()[2])
+
+    def test_job_and_inbox_poll_notice_file_changes_without_a_ledger_write(self):
+        spec = self.finished_local("scan", "failed")
+        output_dir = self.home / spec["write_root"] / "nested"
+        output_dir.mkdir(parents=True)
+        log = self.home / "jobs" / "scan" / "out.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("first output\n")
+        for path in ("/job/scan", "/inbox"):
+            with self.subTest(path=path):
+                code, _, page = self.request(path)
+                self.assertEqual(code, 200)
+                revision = re.search(r'data-revision="([^"]+)"', page)
+                self.assertIsNotNone(revision, "file-backed pages must also use revision polling")
+                probe = "/revision?" + urlencode({"page": path})
+                with patch.object(dashboard, "render", wraps=dashboard.render) as render:
+                    self.assertEqual(json.loads(self.request(probe)[2])["revision"], revision[1])
+                    with log.open("a") as output:
+                        output.write(f"more output on {path}\n")
+                    self.assertNotEqual(json.loads(self.request(probe)[2])["revision"], revision[1])
+                    render.assert_not_called()
+                self.assertIn(f"more output on {path}", self.request(path)[2])
+        path = "/job/scan"
+        revision = re.search(r'data-revision="([^"]+)"', self.request(path)[2])[1]
+        (output_dir / "proof.txt").write_text("updated artifact")
+        self.assertNotEqual(json.loads(self.request("/revision?" + urlencode({"page": path}))[2])["revision"], revision)
+        self.assertIn("updated artifact", self.request(path)[2])
+
+    def test_idle_job_poll_updates_the_progress_estimate(self):
+        self.local_job(log=b"completed 1 of 2")
+        start = time.time()
+        with self.ledger() as led:
+            led.set_state("scan-local", "running", started=start)
+        path = "/job/scan-local"
+        with patch.object(time, "time", return_value=start + 40):
+            _, _, page = self.request(path)
+        self.assertIn("~40 s left", page)
+        revision = re.search(r'data-revision="([^"]+)"', page)[1]
+        with patch.object(time, "time", return_value=start + 50):
+            data = json.loads(self.request("/revision?" + urlencode({"page": path}))[2])
+        self.assertEqual(data["revision"], revision)
+        self.assertIn("~50 s left", data["clocks"])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_dashboard_client_only_requests_html_after_a_revision_change(self):
+        start = dashboard.SCRIPT.index("const pace = ")
+        end = dashboard.SCRIPT.index("async function go(", start)
+        probe = """
+const assert = require('node:assert/strict');
+const location = {pathname: '/', search: '?t=fixture', href: 'http://localhost/?t=fixture'};
+const document = {hidden: false, body: {dataset: {revision: 'r1'}}};
+let requests = [], revision = 'r1', applied = [];
+let ended = false, inflight = 0, moving = 0, failures = 0, timer = 0, skew = 0;
+let polling = false, pendingPage = '';
+const setTimeout = () => 0, clearTimeout = () => {};
+const $ = () => null, live = () => {};
+const parse = text => ({text, body: {dataset: {}}});
+const apply = doc => { applied.push(doc.text); };
+const fetch = async url => {
+  requests.push(url);
+  return {ok: true, status: 200, json: async () => ({revision, now: 1000, host: ''}),
+          text: async () => '<html>updated</html>'};
+};
+""" + dashboard.SCRIPT[start:end] + """
+(async () => {
+  await poll();
+  assert.deepEqual(requests, ['/revision?t=fixture']);
+  assert.deepEqual(applied, []);
+  revision = 'r2';
+  await poll();
+  assert.deepEqual(requests, ['/revision?t=fixture', '/revision?t=fixture', '/?t=fixture']);
+  assert.deepEqual(applied, ['<html>updated</html>']);
+  requests = [];
+  document.body.dataset.revision = 'r2';
+  pendingPage = '<html>deferred</html>';
+  await poll();
+  assert.deepEqual(requests, ['/revision?t=fixture']);
+  assert.deepEqual(applied, ['<html>updated</html>', '<html>deferred</html>']);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-e", probe], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_every_response_carries_the_security_headers_and_app_js_needs_no_token(self):
         csp = ("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; "
                "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -232,6 +336,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(script, dashboard.SCRIPT)
         bad_host = {"Host": f"example.test:{self.server.server_port}"}
         self.assertEqual(self.request("/app.js", token=False, headers=bad_host)[0], 403)
+        self.assertEqual(self.request("/revision", token=False)[0], 403)
+        self.assertEqual(self.request("/revision", headers=bad_host)[0], 403)
 
     def raw(self, path, headers=None):
         """A tokenless GET answered as bytes."""

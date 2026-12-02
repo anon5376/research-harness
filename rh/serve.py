@@ -17,6 +17,7 @@ import shutil
 import shlex
 import socket
 import socketserver
+import sqlite3
 import threading
 import time
 import tomllib
@@ -661,7 +662,7 @@ def _log_total(cfg, job):
     return n
 
 
-def _outputs(cfg, shown):
+def _outputs(cfg, shown, stamps=None):
     """The folder a job wrote into, or None: a local job's own folder under $RH_HOME, or a collected cloud job's
     write root in the scratch worktree the result was checked in. It always lies inside $RH_HOME."""
     job = shown.get("job") or {}
@@ -674,13 +675,15 @@ def _outputs(cfg, shown):
     else:
         return None
     root = (base / spec.get("write_root", "")).resolve()
-    return root if root.is_relative_to(home) and root != home and root.is_dir() else None
+    if root == home or not root.is_relative_to(home):
+        return None
+    return root if _watch(stamps, root).is_dir() else None
 
 
 _ANSWER = 200_000  # characters of an answer shown in the chat; the file keeps the rest
 
 
-def _thread(cfg, job, most=20):
+def _thread(cfg, job, most=20, *, stamps=None):
     """The earlier runs of a job, oldest first, as the chat shows them: what was asked in each (the first run's brief,
     then each follow-up), the agent and model that ran it, its state and its answer if it left one."""
     led = Ledger(Path(cfg["home"]) / "ledger.db")
@@ -698,8 +701,8 @@ def _thread(cfg, job, most=20):
     thread = []
     for row in reversed(runs):
         spec = row["spec"]
-        root = _outputs(cfg, {"job": row}) if row["state"] in TERMINAL else None
-        said = root / "answer.md" if root else None
+        root = _outputs(cfg, {"job": row}, stamps) if row["state"] in TERMINAL else None
+        said = _watch(stamps, root / "answer.md") if root else None
         answer = (said.read_text(encoding="utf-8", errors="replace")[:_ANSWER]
                   if said and said.is_file() and not said.is_symlink() else "")
         who = dashboard.agent_of(spec.get("command"))
@@ -708,14 +711,21 @@ def _thread(cfg, job, most=20):
     return thread
 
 
-def _files(root, skip=()):
+def _files(root, skip=(), *, stamps=None):
     """([{path, size}], peek): what a finished job left in its folder, and the start of its first small text file."""
     found, peek = [], None
-    for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()):
+    paths = []
+    for directory, subdirs, names in os.walk(root):
+        directory = Path(directory)
+        for name in subdirs:
+            if not (directory / name).is_symlink():
+                _watch(stamps, directory / name)  # additions and removals below the output root
+        paths.extend(directory / name for name in names)
+    for path in sorted(paths):
         rel = path.relative_to(root).as_posix()
-        if rel in skip:
+        if rel in skip or path.is_symlink() or not path.is_file():
             continue
-        size = path.stat().st_size
+        size = _watch(stamps, path).stat().st_size
         found.append({"path": rel, "size": size})
         if peek is None and size <= _PEEK:
             try:
@@ -765,13 +775,13 @@ def _fails(cfg, ids):
 _HEADS = {}  # answer.md path -> (mtime_ns, first line): the list asks for every done job's on each page
 
 
-def _kept(cfg, job):
+def _kept(cfg, job, stamps=None):
     """The run a done or failed swarm judge kept ("w1", "combined" or "none"), from its swarm-result.json; "" for
     any other job or when the judge left none."""
     if not job["spec"].get("after_any") or job.get("state") not in ("done", "failed"):
         return ""
-    root = _outputs(cfg, {"job": job})
-    found = root / "swarm-result.json" if root else None
+    root = _outputs(cfg, {"job": job}, stamps)
+    found = _watch(stamps, root / "swarm-result.json") if root else None
     try:
         if found is None or found.is_symlink() or not found.is_file():
             return ""
@@ -781,7 +791,7 @@ def _kept(cfg, job):
     return str(value.get("kept") or "") if isinstance(value, dict) else ""
 
 
-def _swarm_stats(cfg, job):
+def _swarm_stats(cfg, job, stamps=None):
     """Each of a swarm judge's runs' diff size as [added, removed], counted from the changes.patch its own
     folder holds (its first megabyte, counted as dashboard._diff_parse counts a patch); a run that left no
     patch has no entry."""
@@ -792,8 +802,8 @@ def _swarm_stats(cfg, job):
             if not isinstance(rid, str):
                 continue
             row = led.job(rid)
-            root = _outputs(cfg, {"job": row, "receipt": led.receipt(rid)}) if row else None
-            patch = root / "changes.patch" if root else None
+            root = _outputs(cfg, {"job": row, "receipt": led.receipt(rid)}, stamps) if row else None
+            patch = _watch(stamps, root / "changes.patch") if root else None
             try:
                 if patch is None or patch.is_symlink() or not patch.is_file():
                     continue
@@ -808,13 +818,13 @@ def _swarm_stats(cfg, job):
     return stats
 
 
-def _said_head(cfg, job):
+def _said_head(cfg, job, stamps=None):
     """The first line of a done local job's answer.md, which names the run in the lists better than its brief when
     the same brief ran many times; "" when it left none."""
     if job.get("state") != "done" or job["spec"].get("kind") != "local-shell":
         return ""
-    root = _outputs(cfg, {"job": job})
-    said = root / "answer.md" if root else None
+    root = _outputs(cfg, {"job": job}, stamps)
+    said = _watch(stamps, root / "answer.md") if root else None
     try:
         if said is None or said.is_symlink():
             return ""
@@ -827,22 +837,36 @@ def _said_head(cfg, job):
         return ""
 
 
-def _meta(cfg):
+def _meta(cfg, visible=(), stamps=None):
     """What the status view leaves out and the app needs: each job's brief, kind, seat, time limit, times and the run
     it follows; the inbox items settled in the last day; and, for the Inbox, the one item asked for, open or not."""
     led = Ledger(Path(cfg["home"]) / "ledger.db")
     try:
+        jobs = led.jobs()
+        # Only displayed labels, and the prior or swarm runs they take their title from, need file watches.
+        specs = {j["id"]: j["spec"] for j in jobs}
+        queue, watched_jobs = list(visible), set()
+        while queue:
+            jid = queue.pop()
+            if not isinstance(jid, str) or jid in watched_jobs or jid not in specs:
+                continue
+            watched_jobs.add(jid)
+            spec = specs[jid]
+            if spec.get("prior"):
+                queue.append(spec["prior"])
+            if spec.get("after_any"):
+                queue.extend(spec.get("after") or [])
         meta = {j["id"]: {"brief": j["spec"].get("brief", ""), "kind": j["spec"].get("kind", ""),
                           "seat": j["spec"].get("seat", ""), "timeout_min": j["spec"].get("timeout_min"),
                           "created": j.get("created"), "started": j.get("started"), "updated": j.get("updated"),
                           "prior": j["spec"].get("prior", ""), "changed": j["spec"].get("changed", ""),
-                          "said": _said_head(cfg, j),
+                          "said": _said_head(cfg, j, stamps if j["id"] in watched_jobs else None),
                           "model": (dashboard.agent_of(j["spec"].get("command")) or ("", ""))[1],
                           "goal": j["spec"].get("goal", ""),
                           # a swarm's judge names its runs, so the app shows them as its work
                           "after": list(j["spec"].get("after") or []) if j["spec"].get("after_any") else [],
-                          "state": j["state"], "kept": _kept(cfg, j)}
-                for j in led.jobs()}
+                          "state": j["state"], "kept": _kept(cfg, j, stamps if j["id"] in watched_jobs else None)}
+                for j in jobs}
         since = time.time() - _SETTLED
         items = led.inbox(open_only=False)
         settled = [i for i in items if i.get("resolved") and i["resolved"] >= since][-100:]
@@ -1018,6 +1042,7 @@ class _Checks:
 class _Server(http.server.HTTPServer):
     checks = None
     talk = None
+    revision_ledger = None
 
     def server_bind(self):
         # HTTPServer asks the resolver for the host's full name, which can hang on a machine whose reverse lookup
@@ -1035,7 +1060,36 @@ class _Server(http.server.HTTPServer):
             self.talk.close()
         if self.checks:
             self.checks.stop()
+        if self.revision_ledger:
+            self.revision_ledger.close()
         super().server_close()
+
+
+def _stamp(path):
+    try:
+        st = path.stat()
+        return st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
+    except OSError:
+        return None
+
+
+def _watch(stamps, path):
+    if stamps is not None and path not in stamps:
+        stamps[path] = _stamp(path)
+    return path
+
+
+def _head_stamp(repo):
+    git_dir = repo / ".git"
+    try:
+        if git_dir.is_file():
+            marker = git_dir.read_text(encoding="utf-8").strip()
+            if not marker.startswith("gitdir: "):
+                return None
+            git_dir = repo / marker.removeprefix("gitdir: ")
+    except (OSError, UnicodeError):
+        return None
+    return _stamp(git_dir / "HEAD")
 
 
 def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | None = None,
@@ -1046,10 +1100,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
     query = urllib.parse.urlencode({"t": token})
     page_path = "/?" + query
     last_result = None
+    actions = 0
     draft = None  # the last New job form that the harness refused
-    # Two first opens of a new ledger at once (the loop's and a page's) can fail with "database is locked", so the
-    # ledger is created here, before either runs.
-    Ledger(Path(cfg["home"]) / "ledger.db").close()
+    home, repo = Path(cfg["home"]), Path(cfg["repo"]["path"])
+    revision_epoch = secrets.token_hex(8)
+    revision_inputs, revision = None, 0
+    page_files = {}  # recently rendered paths -> (tag, file stamps, clocks), shared by tabs on the same page
+    revision_files = (home / "config.toml", home / hierarchy.FILE, repo / "seats.toml", config.REPO / "policy.toml")
     direct_chat = talk.Talk(cfg)
     loop = _Checks(cfg, supervisor) if checks else None
     spec_text = None  # `rh env spec`, read once, for the Codex cloud setup card
@@ -1077,6 +1134,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             return devin_seen[1]
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        page_stamps = None
+
         def log_message(self, format, *args):
             # Request targets contain the access token. Never log them.
             pass
@@ -1134,6 +1193,43 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
 
         def json_reply(self, code, value):
             self.reply(code, json.dumps(value), content_type="application/json; charset=utf-8")
+
+        def dashboard_revision(self, now):
+            nonlocal revision_inputs, revision
+            # data_version is connection-local. Only the serial HTTP server uses this connection after startup.
+            version = self.server.revision_ledger.version()
+            try:
+                heartbeat = json.loads((home / "supervisor.json").read_text(encoding="utf-8"))
+                tick = (heartbeat["pid"], heartbeat["ts"], round(now - heartbeat["ts"]) > dashboard._STALE)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                tick = None
+            checks = loop.state() if loop else {}
+            key = (version, actions, *(checks.get(k) for k in ("mode", "pid", "failed")), tick,
+                   time.localtime(now)[:3], _head_stamp(repo), *map(_stamp, revision_files))
+            if key != revision_inputs:
+                revision_inputs = key
+                revision += 1
+            return f"{revision_epoch}-{revision}"
+
+        def begin_page(self):
+            # Sample before reading any job, file or inbox row. A concurrent change gets a fresh poll.
+            self.page_stamps = {}
+            self.snapshot_at = time.time()
+            try:
+                self.base_revision = self.dashboard_revision(self.snapshot_at)
+            except sqlite3.Error:
+                self.base_revision = ""  # a normal page fetch remains possible
+
+        def rendered_revision(self, clocks):
+            path = urllib.parse.urlsplit(self.path).path
+            previous = page_files.pop(path, None)
+            if not self.base_revision or not self.page_stamps:
+                return self.base_revision
+            tag = previous[0] if previous and previous[1] == self.page_stamps else secrets.token_hex(8)
+            page_files[path] = (tag, self.page_stamps, clocks)
+            if len(page_files) > 64:
+                del page_files[next(iter(page_files))]  # an evicted tab refreshes when it polls again
+            return f"{self.base_revision}.{tag}"
 
         def talk_get(self, path):
             parts = path.split("/")
@@ -1223,6 +1319,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
         def page(self, extra=None, status=200):
             """Render the app over the status view plus `extra`, and hand it the last action's result once."""
             nonlocal last_result
+            extra = extra or {}
+            if self.page_stamps is None:
+                self.begin_page()
             # The check loop may print a rare warning to stderr while this runs; keep it out of the JSON.
             code, output, errors = _call(cfg, ["status", "--json"], split=True)
             if code != 0:
@@ -1230,7 +1329,11 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 return
             view = json.loads(output)
             ready = bool(cfg["cloud"]["env_id"])
-            meta, settled, items = _meta(cfg)
+            visible = {row["id"] for group in ("recent", "live", "not_started") for row in view[group]}
+            shown = extra.get("open") or {}
+            if shown.get("job"):
+                visible.add(shown["job"]["id"])
+            meta, settled, items = _meta(cfg, visible, self.page_stamps)
             view.update({"can_add": True, "compose": draft or {}, "meta": meta, "settled": settled,
                          "background": cfg.get("appearance", {}).get("background"),
                          "tint": cfg.get("appearance", {}).get("tint"),
@@ -1239,7 +1342,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                          "swarm": _swarm_view(cfg),
                          "cloud_ready": ready, "checks": loop.state() if loop else None, "seats": _seats(cfg),
                          "host": machine(), "pacing": {k: cfg["cloud"].get(k) for k in ("min_gap_s", "max_per_hour")},
-                         **(extra or {})})
+                         **extra})
             policy_path = config.REPO / "policy.toml"
             view["job_policy"] = contract.load_policy(policy_path) if policy_path.is_file() else {}
             if not view.get("open") and not view.get("box"):
@@ -1257,6 +1360,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if view.get("box"):  # the Inbox shows where each failed local job stopped, as its page does
                 failed = [r["id"] for r in view.get("recent", []) if isinstance(r, dict)
                           and r.get("state") in dashboard._FAILED]
+                for jid in failed:
+                    _watch(self.page_stamps, home / "jobs" / jid / "out.log")
                 view["tails"] = {jid: _tail(cfg, jid) for jid in failed}
                 view["fails"] = _fails(cfg, failed)
             if view.get("box") and view.get("pick") is None:
@@ -1271,11 +1376,25 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                     status = 404
                 elif item["kind"] == "web-launch" and item.get("job") and not item.get("resolved"):
                     # The prompt a person pastes into the Codex web composer, as on the job's own page.
+                    _watch(self.page_stamps, home / "prompts" / (item["job"] + ".txt"))
                     code, prompt, _ = _call(cfg, ["cloud", "prompt", "--", item["job"]], split=True)
                     view["prompt"] = prompt if code == 0 else None
             if not ready:
                 view["env_spec"] = env_spec()
-            self.reply(status, dashboard.render(view, time.time(), token=token, result=last_result))
+            now = time.time()
+            if self.base_revision:
+                # The failure window and stalled-log warning can expire without a ledger or file write.
+                deadlines = [meta[jid]["updated"] + dashboard._FAILURE_WINDOW for jid in visible
+                             if jid in meta and meta[jid]["state"] in dashboard._FAILED]
+                if shown.get("log_at") is not None:
+                    deadlines.append(shown["log_at"] + 300)
+                job = shown.get("job") or {}
+                if job.get("started") is not None and job.get("state") in ("running", "stalled"):
+                    deadlines.append(job["started"] + 30)  # the progress estimate can first appear
+                expiry = min((t for t in deadlines if t > self.snapshot_at), default=0)
+                clocks = []
+                view.update(revision=self.rendered_revision(clocks), revision_expiry=expiry, poll_clocks=clocks)
+            self.reply(status, dashboard.render(view, now, token=token, result=last_result))
             last_result = None
 
         def job(self, jid):
@@ -1304,6 +1423,22 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             query_fields = urllib.parse.parse_qs(target.query, keep_blank_values=True)
             if not self.valid_token(query_fields):
                 self.reply(403)
+                return
+            if target.path == "/revision":
+                now = time.time()
+                try:
+                    current = self.dashboard_revision(now)
+                except sqlite3.Error:
+                    self.json_reply(500, {"error": "ledger revision unavailable"})
+                else:
+                    # Only page paths already rendered by this server can select a set of files.
+                    watched = page_files.get(query_fields.get("page", ["/"])[0])
+                    clocks = []
+                    if watched and all(_stamp(p) == stamp for p, stamp in watched[1].items()):
+                        current += "." + watched[0]
+                        clocks = [formatter(now, *args) for formatter, args in watched[2]]
+                    self.json_reply(200, {"revision": current, "now": now, "host": dashboard._host(machine()),
+                                          "clocks": clocks})
                 return
             if target.path.startswith((talk.API_PATH + "/", "/talk/image/")):
                 self.talk_get(target.path)
@@ -1337,10 +1472,12 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 self.page({"open": None, "box": True, "pick": int(parts[2])})
             elif len(parts) == 3 and parts[1] == "job" and contract.JOB_ID_RE.fullmatch(parts[2]):
                 jid = parts[2]
+                self.begin_page()
                 shown = self.job(jid)
                 if shown is None:
                     self.page({"open": {"id": jid, "job": None}}, 404)
                     return
+                _watch(self.page_stamps, home / "jobs" / jid / "out.log")
                 shown["log"], shown["log_cut"] = _log(cfg, jid)
                 if shown["job"]["state"] == "stalled":  # past its limit: is it still writing, or quiet?
                     try:
@@ -1350,15 +1487,17 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 if shown["log_cut"] and shown["job"]["state"] not in (*dashboard._PRE, *dashboard._LIVE):
                     shown["log_total"] = _log_total(cfg, jid)  # a finished log no longer grows: name its length
                 if shown["job"]["kind"] == "gpt-chat":
+                    _watch(self.page_stamps, chat.reply_path(cfg, jid))
                     shown["reply"] = chat.read_reply(cfg, jid)  # the job's result, read as the next message
                 elif shown["job"]["state"] == "handoff":
                     # The prompt a person pastes into the Codex web composer, so the launch needs no terminal.
+                    _watch(self.page_stamps, home / "prompts" / f"{jid}.txt")
                     code, prompt, _ = _call(cfg, ["cloud", "prompt", "--", jid], split=True)
                     shown["prompt"] = prompt if code == 0 else None
-                root = _outputs(cfg, shown) if shown["job"]["state"] in TERMINAL else None
+                root = _outputs(cfg, shown, self.page_stamps) if shown["job"]["state"] in TERMINAL else None
                 if root:
                     # An answer shown in the chat is read here and left out of the files, so it appears once.
-                    said = root / "answer.md"
+                    said = _watch(self.page_stamps, root / "answer.md")
                     chat_answer = (shown["job"].get("spec", {}).get("answer", "chat") == "chat" and said.is_file()
                                    and not said.is_symlink())
                     if chat_answer:
@@ -1368,7 +1507,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         ("base",) if dashboard.agent_of(shown["job"].get("spec", {}).get("command")) else ())
                     if shown["job"].get("spec", {}).get("after_any"):  # a swarm judge: its verdicts and the run kept
                         for name, key in (("swarm-checks.json", "swarm_checks"), ("swarm-result.json", "swarm_kept")):
-                            found = root / name
+                            found = _watch(self.page_stamps, root / name)
                             if found.is_file() and not found.is_symlink():
                                 try:
                                     value = json.loads(found.read_text(encoding="utf-8"))
@@ -1380,9 +1519,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                                     if isinstance(check, str) and check:
                                         shown["swarm_final"] = check  # the kept tree's own check, when it ran
                             skip += (name,)
-                    shown["files"], shown["peek"] = _files(root, skip=skip)
+                    shown["files"], shown["peek"] = _files(root, skip=skip, stamps=self.page_stamps)
                     # Load structured RESULT.json when present (local or collected cloud worktree)
-                    res_file = root / "RESULT.json"
+                    res_file = _watch(self.page_stamps, root / "RESULT.json")
                     if res_file.is_file() and not res_file.is_symlink():
                         try:
                             parsed_res = json.loads(res_file.read_text(encoding="utf-8"))
@@ -1391,9 +1530,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         except (OSError, ValueError):
                             pass
                     # Parse unified diff into per-file sections for inline collapsible diff review
-                    patch_file = root / "changes.patch"
+                    patch_file = _watch(self.page_stamps, root / "changes.patch")
                     if not (patch_file.is_file() and not patch_file.is_symlink()):
-                        saved_p = Path(cfg["home"]) / "diffs" / f"{jid}.patch"
+                        saved_p = _watch(self.page_stamps, home / "diffs" / f"{jid}.patch")
                         patch_file = saved_p if saved_p.is_file() and not saved_p.is_symlink() else None
                     if patch_file is not None:
                         try:
@@ -1404,9 +1543,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         except OSError:
                             pass
                 if shown["job"].get("spec", {}).get("after_any"):  # a swarm judge: each run's diff size
-                    shown["swarm_stats"] = _swarm_stats(cfg, shown["job"])
+                    shown["swarm_stats"] = _swarm_stats(cfg, shown["job"], self.page_stamps)
                 if shown["job"].get("spec", {}).get("prior"):
-                    shown["thread"] = _thread(cfg, shown["job"])  # the chat so far, while this run works too
+                    shown["thread"] = _thread(cfg, shown["job"], stamps=self.page_stamps)
                 self.page({"open": shown})
             elif (len(parts) == 4 and parts[1] == "job" and parts[3] == "file"
                     and contract.JOB_ID_RE.fullmatch(parts[2])):
@@ -1440,7 +1579,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             self.reply(200, text, content_type="text/plain; charset=utf-8")
 
         def do_POST(self):
-            nonlocal last_result, draft
+            nonlocal last_result, draft, actions
             self.body_read = False
             if not self.valid_host():
                 self.reply(403)
@@ -1636,9 +1775,16 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         back = f"/job/{made}" if code == 0 else "/new"
                     elif code == 0 and made:
                         back = f"/job/{made}"
+            actions += 1
             self.reply(303, location=back + "?" + query if back != "/" else page_path)
 
     server = _Server((host, port), Handler)
+    # Create the ledger before the check loop and HTTP server start, so they cannot race to initialize it.
+    try:
+        server.revision_ledger = Ledger(home / "ledger.db", check_same_thread=False)
+    except Exception:
+        server.server_close()
+        raise
     server.checks = loop
     server.talk = direct_chat
     return server, f"http://127.0.0.1:{server.server_port}{page_path}"

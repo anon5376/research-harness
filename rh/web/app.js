@@ -1,4 +1,4 @@
-// The client for the live page, served same-origin at /app.js. It polls the page it shows, swaps only what changed
+// The client for the live page, served same-origin at /app.js. It polls for changes and swaps only what changed
 // (FLIP for rows that move between groups), follows app links without reloading, posts forms with fetch and says what
 // happened in a toast, and adds the keyboard and the ⌘K palette. It also draws the sea in characters: each seat as
 // a jellyfish, with fish, bacteria, plankton, an eel and an octopus that count what the page shows. Everything that
@@ -22,6 +22,7 @@ const compact = matchMedia('(max-width: 900px)');
 const sidebarToggle = $('.sidebar-toggle');
 const byKey = (k, r = document) => r.querySelector('[data-key="' + CSS.escape(k) + '"]');
 let skew = 0, inflight = 0, failures = 0, timer = 0, stash = null, ended = false, moving = 0, kind = '';
+let polling = false, pendingPage = '';
 
 const span = s => s < 60 ? s + ' s' : s < 3600 ? Math.floor(s / 60) + ' min'
   : s < 86400 ? Math.floor(s / 3600) + ' h' : Math.floor(s / 86400) + ' d';
@@ -677,7 +678,7 @@ function filter() {
   }
 }
 
-function apply(doc, nav) {
+function apply(doc, nav, html) {
   // the server was restarted with a new look or client: load the whole page again rather than mix the two
   const build = doc.body.dataset.build;
   if (build && document.body.dataset.build && build !== document.body.dataset.build) { location.reload(); return null; }
@@ -693,7 +694,8 @@ function apply(doc, nav) {
   // A different page, or a page whose sections changed (a job finished and grew a receipt), is swapped whole, unless
   // someone is typing in it; then only the parts that still match are updated.
   let swap = !!(pane && fresh) && (nav || pane.dataset.pane !== fresh.dataset.pane || regions(pane) !== regions(fresh));
-  if (swap && !nav && busy(pane)) swap = false;
+  let deferred = false;
+  if (swap && !nav && busy(pane)) { swap = false; deferred = true; }
   for (const el of $$('[data-region]', doc)) {
     if (swap && fresh.contains(el)) continue;
     const old = $('[data-region="' + el.dataset.region + '"]');
@@ -715,9 +717,11 @@ function apply(doc, nav) {
     }
     if (!$('.body', el)) {
       if (!busy(old)) { old.replaceWith(el); if (!nav && !el.hasAttribute('data-still')) play(el, 'arrived', 400); }
+      else deferred = true;
       continue;
     }
     if (sync(old, el, doc, before, added, changed)) old.dataset.sig = el.dataset.sig;
+    else deferred = true;
     old.hidden = el.hidden;
   }
   if (swap) {
@@ -746,6 +750,11 @@ function apply(doc, nav) {
   }
   const banner = $('#result');
   if (banner && !nav) banner.remove();
+  // Keep any update held back by an input or open dialog so the next idle poll can retry it locally.
+  const revision = doc.body.dataset.revision || '';
+  pendingPage = deferred && revision ? html : '';
+  document.body.dataset.revision = revision;
+  document.body.dataset.revisionExpiry = doc.body.dataset.revisionExpiry || '';
   clock();
   mark();
   filter();
@@ -776,19 +785,51 @@ function live(state) {
 const pace = () => document.body.dataset.pace === 'fast' ? 1500 : 4000;
 async function poll() {
   clearTimeout(timer);
-  if (ended) return;
+  if (ended || polling) return;
   if (!document.hidden && !inflight && !moving) {
+    polling = true;
     try {
       const here = location.href;
-      const r = await fetch(location.pathname + location.search, { cache: 'no-store' });
-      if (r.status === 403) return live('ended');
-      if (!r.ok && r.status !== 404) throw new Error('status ' + r.status);
-      const doc = parse(await r.text());
-      if (inflight) stash = doc.getElementById('result') || stash;
-      else if (!moving && location.href === here) { const res = apply(doc, false); if (res) report(res); }
+      const options = { cache: 'no-store' };
+      const {revision, revisionExpiry} = document.body.dataset;
+      let update = null;
+      if (revision) {
+        const query = new URLSearchParams(location.search);
+        if (location.pathname === '/') query.delete('page');
+        else query.set('page', location.pathname);
+        const r = await fetch('/revision?' + query, options);
+        if (r.status === 403) return live('ended');
+        if (r.ok) update = await r.json();
+      }
+      if (!inflight && !moving && location.href === here) {
+        if (update && update.revision === revision && (!+revisionExpiry || update.now < +revisionExpiry)) {
+          if (pendingPage) {
+            const doc = parse(pendingPage);
+            doc.body.dataset.now = update.now;
+            apply(doc, false, pendingPage);
+          }
+          skew = update.now - Date.now() / 1000;
+          if (update.clocks?.length) for (const el of $$('[data-poll-time]')) {
+            const value = update.clocks[+el.dataset.pollTime];
+            if (value !== undefined && el.textContent !== value) el.textContent = value;
+          }
+          const host = $('[data-region="host"]');
+          const fresh = $('[data-region="host"]', parse(update.host));
+          if (host && fresh && host.dataset.sig !== fresh.dataset.sig) host.replaceWith(fresh);
+        } else {
+          const r = await fetch(location.pathname + location.search, options);
+          if (r.status === 403) return live('ended');
+          if (!r.ok && r.status !== 404) throw new Error('status ' + r.status);
+          const html = await r.text(), doc = parse(html);
+          if (inflight) stash = doc.getElementById('result') || stash;
+          else if (!moving && location.href === here) { const res = apply(doc, false, html); if (res) report(res); }
+        }
+      }
       failures = 0; live('on');
     } catch (err) { failures += 1; live('off'); }
+    finally { polling = false; }
   }
+  clearTimeout(timer);
   timer = setTimeout(poll, failures ? Math.min(30000, 4000 * 2 ** failures) : pace());
 }
 
@@ -798,9 +839,9 @@ async function go(url, push) {
   try {
     const r = await fetch(url, { cache: 'no-store' });
     if (r.status === 403) { live('ended'); return; }
-    const doc = parse(await r.text());
+    const html = await r.text(), doc = parse(html);
     if (push) history.pushState(null, '', r.url || url);
-    const res = apply(doc, true);
+    const res = apply(doc, true, html);
     if (res) report(res);
     settle();
   } catch (err) { location.href = url; }
@@ -884,11 +925,12 @@ document.addEventListener('submit', async e => {
   btn.setAttribute('aria-busy', 'true');
   const early = form.matches('.compose') ? pending(form) : null;
   inflight += 1; stash = null;
-  let doc = null, code = null, say = '', out = '', reached = true, landed = null;
+  let doc = null, html = '', code = null, say = '', out = '', reached = true, landed = null;
   try {
     const r = await fetch(form.action, { method: 'POST', body });
     if (r.status === 403) live('ended');
-    doc = parse(await r.text());
+    html = await r.text();
+    doc = parse(html);
     if (r.redirected && new URL(r.url).pathname !== location.pathname) landed = r.url;
     const res = doc.getElementById('result') || stash;
     if (res) {
@@ -907,8 +949,8 @@ document.addEventListener('submit', async e => {
   if (ok) { const d = form.closest('details'); if (d) d.open = false; if (!landed) form.reset(); }
   inflight -= 1;
   if (doc && doc.body && doc.body.dataset.now) {
-    if (landed) { history.pushState(null, '', landed); apply(doc, true); settle(); }
-    else apply(doc, false);
+    if (landed) { history.pushState(null, '', landed); apply(doc, true, html); settle(); }
+    else apply(doc, false, html);
   }
   if (ok && row && !landed) { const again = byKey(row.dataset.key); if (again) (again.querySelector('a.item, a.ib') || again).focus({ preventScroll: true }); }
   if (!document.activeElement || document.activeElement === document.body) { const p = $('.pane'); if (p) p.focus({ preventScroll: true }); }

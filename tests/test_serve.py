@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from rh import config, contract, dashboard, oslock
+from rh.adapters import local_shell
 from rh.ledger import Ledger
 from rh.supervisor import AlreadyRunning, single_instance
 from tests.test_bundle import export_in_clone
@@ -1206,6 +1207,10 @@ class ServeTest(unittest.TestCase):
                 self.assertNotIn('class="context-ring"', page)
             finally:
                 release.touch()
+                runner = self.home / "jobs" / "compare" / "runner.json"
+                if runner.is_file():
+                    pid = json.loads(runner.read_bytes())["pid"]
+                    self.assertTrue(until(lambda: not local_shell._alive(pid)), "runner kept out.log open")
             with self.ledger() as led:
                 self.assertTrue(until(lambda: led.job("compare")["state"] == "done"))
                 self.assertEqual([check["exit"] for check in led.receipt("compare")["checks"]], [0, 0])

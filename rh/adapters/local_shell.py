@@ -164,7 +164,11 @@ def _exec(argv):
         code = _run_in(a.cwd, lambda: lease.run(cmd, "local-shell", lock_path=Path(a.lock), max_load=a.max_load,
                                                  max_wait=a.max_wait))
     else:
-        code = _run_in(a.cwd, lambda: subprocess.run(cmd).returncode)
+        # Explicit stdio: Windows passes a child none of a detached runner's redirected handles, so the job wrote to
+        # a console of its own and out.log stayed empty. fd 1 and 2 are out.log here, by start().
+        quiet = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        code = _run_in(a.cwd, lambda: subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=1, stderr=2,
+                                                     **quiet).returncode)
     tmp = Path(a.dir) / "exit.tmp"
     tmp.write_text(str(code), encoding="utf-8")
     tmp.replace(Path(a.dir) / "exit")

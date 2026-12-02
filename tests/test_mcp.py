@@ -74,9 +74,10 @@ class McpTest(unittest.TestCase):
         self.home.mkdir()
         self.repo.mkdir()
         git(self.repo, "init", "-q")
+        git(self.repo, "config", "core.autocrlf", "false")
         (self.repo / "rh").mkdir()
         (self.repo / "rh" / "ledger.py").write_text("STATES = ('done', 'failed')\n", encoding="utf-8")
-        (self.repo / "notes.md").write_text("é ünïcode stays\n", encoding="utf-8")
+        (self.repo / "notes.md").write_text("é ünïcode stays\n", encoding="utf-8", newline="\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "first")
         (self.repo / ".env").write_text("SECRET=1\n", encoding="utf-8")  # on disk, never tracked
@@ -223,8 +224,8 @@ class McpTest(unittest.TestCase):
         self.assertIn("not UTF-8", text)
 
     def test_a_long_file_comes_in_pages_that_join_back_to_it(self):
-        body = ("é" * 99 + "\n") * 2_500  # 250,000 characters, not ASCII, so pages count characters
-        (self.repo / "big.txt").write_text(body, encoding="utf-8")
+        body = ("é" * 98 + "\r\n") * 2_500  # 250,000 characters; committed CRLF is part of the file
+        (self.repo / "big.txt").write_bytes(body.encode("utf-8"))
         git(self.repo, "add", "big.txt")
         git(self.repo, "commit", "-q", "-m", "big")
         error, first = self.call("read_file", path="big.txt")
@@ -297,7 +298,7 @@ class TunnelTest(unittest.TestCase):
         self.key.parent.mkdir()
         self.key.write_text("sk-not-read\n", encoding="utf-8")
         self.key.chmod(0o600)
-        self.bin = self.home / "tunnel-client"
+        self.bin = self.home / ("tunnel-client.exe" if os.name == "nt" else "tunnel-client")
         self.bin.write_text("", encoding="utf-8")
         self.bin.chmod(0o755)
 

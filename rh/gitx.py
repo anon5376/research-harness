@@ -9,8 +9,11 @@ class GitError(RuntimeError):
 
 
 def git(repo, *args, input=None, check=True):
-    r = subprocess.run(["git", "-C", str(repo), *args], input=input, capture_output=True, text=True,
-                       encoding="utf-8", timeout=120)
+    # A text-mode stdin expands LF to CRLF on Windows, corrupting Git's binary patch headers.
+    r = subprocess.run(["git", "-C", str(repo), *args], input=input.encode("utf-8") if input is not None else None,
+                       capture_output=True, timeout=120)
+    r.stdout = r.stdout.decode("utf-8")
+    r.stderr = r.stderr.decode("utf-8")
     if check and r.returncode != 0:
         raise GitError(f"git {' '.join(args[:3])}: {(r.stderr or r.stdout).strip()[:300]}")
     return r

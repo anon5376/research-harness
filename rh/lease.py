@@ -237,6 +237,18 @@ def _try_lock(lock_path):
         return None
 
 
+def _std():
+    """This process's std streams as handles for a child. Windows gives a child whose stdio is left unset none of
+    its parent's redirected handles, so a step under the detached local-job runner wrote nothing to its log."""
+    out = {}
+    for name in ("stdin", "stdout", "stderr"):
+        try:
+            out[name] = getattr(sys, name).fileno()
+        except (AttributeError, OSError, ValueError):
+            out[name] = subprocess.DEVNULL
+    return out
+
+
 def _spawn(cmd, fds, env):
     try:
         if os.name == "nt":
@@ -249,7 +261,7 @@ def _spawn(cmd, fds, env):
                     os.set_handle_inheritable(msvcrt.get_osfhandle(duplicate), True)
                 startup = subprocess.STARTUPINFO()
                 startup.lpAttributeList = {"handle_list": [msvcrt.get_osfhandle(fd) for fd in duplicates]}
-                process = subprocess.Popen(cmd, env=env, startupinfo=startup, close_fds=True)
+                process = subprocess.Popen(cmd, env=env, startupinfo=startup, close_fds=True, **_std())
             finally:
                 for fd in duplicates:
                     os.close(fd)

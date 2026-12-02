@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rh import collect, contract, gitx
 
@@ -142,9 +143,25 @@ class CollectTest(unittest.TestCase):
 
     def test_non_utf8_result_fails_instead_of_raising(self):
         bad = b"\xff\xfe\x00" + self.result().encode()  # the NUL makes git carry it as a binary patch
-        state, rec = self.collect({"runs/j1/RESULT.json": bad})
+        diff = self.task_diff({"runs/j1/RESULT.json": bad})
+        run = subprocess.run
+
+        def windows_text_stdin(*args, **kwargs):
+            # On Windows a text pipe expands LF to CRLF before git sees the binary patch.
+            if os.name != "nt" and isinstance(kwargs.get("input"), str):
+                kwargs["input"] = kwargs["input"].replace("\n", "\r\n")
+            return run(*args, **kwargs)
+
+        with patch.object(subprocess, "run", windows_text_stdin):
+            state, rec = collect.collect_cloud(self.job(), DiffCloud(diff), self.repo, self.home)
         self.assertEqual(state, "failed")
         self.assertIn("not UTF-8", rec["detail"])
+
+    def test_git_returns_utf8_diff_content_with_committed_crlf(self):
+        git(self.repo, "config", "core.autocrlf", "false")
+        (self.repo / "notes.txt").write_bytes("café\r\n".encode("utf-8"))
+        git(self.repo, "add", "notes.txt")
+        self.assertIn("+café\r\n", gitx.git(self.repo, "diff", "--cached").stdout)
 
     def test_utf8_result_still_ends_done_and_reads_model_served(self):
         state, rec = self.collect({"runs/j1/RESULT.json": self.result(model="gpt-5-codex")})

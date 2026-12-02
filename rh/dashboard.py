@@ -3722,6 +3722,7 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
                 '<script src="/app.js" defer></script>\n')
         keys = "".join(f"<dt><kbd>{k}</kbd></dt><dd>{v}</dd>" for k, v in _KEYS)
         extra = (_settings(ctx, preset, tint, theme) + '<div class="toasts" aria-live="polite"></div>'
+                 '<div id="rh-status" class="vh" role="status"></div>'
                  '<dialog id="keys" aria-label="Keyboard shortcuts">'
                  '<p class="title" tabindex="-1" autofocus>Keyboard</p>'
                  '<input type="search" class="keys-q" data-keys-filter placeholder="Filter shortcuts" '

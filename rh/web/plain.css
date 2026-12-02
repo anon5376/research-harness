@@ -3,7 +3,7 @@
 :root { color-scheme: light dark; --rule: GrayText; --muted: GrayText; --amber: #8a5300; --red: #b3261e; --accent: LinkText; }
 @media (prefers-color-scheme: dark) { :root { --amber: #e0a030; --red: #f07068; } } * { box-sizing: border-box; } body { margin: 0; background: Canvas; color: CanvasText; }
 code, pre, kbd, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 60vh; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 60vh; } .peek.diff.whole { max-height: none; }
 h1, h2, h3 { font-size: 1em; margin: 8px 0 4px; } h3 { font-size: .875em; } [hidden] { display: none !important; }
 input, select, textarea, button { max-width: 100%; } textarea { width: 100%; max-height: 40dvh; resize: vertical; } fieldset { margin: 0 0 8px; min-width: 0; }
 .sr, .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -163,6 +163,7 @@ html[data-mode="research"] .jobs .group:not(:has(.row:not([data-where="mac"], [d
 .ibx ul { list-style: none; padding: 0; margin: 0; }
 a.ib { display: grid; gap: 0 6px; grid-template-columns: minmax(0, 1fr) auto; padding: 4px; text-decoration: none; color: inherit; }
 a.ib[aria-current] { outline: 2px solid currentColor; outline-offset: -2px; } .ib-ic, .ib-back { display: none; } .chat-card .acts { margin: 8px 0; }
+:is(.lane .row a.item, .nav a, a.ib):focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
 .ib-s, .ib-id { grid-column: 1 / -1; color: GrayText; font-size: 13px; } .ibx[data-show] .ib-li:not(.settled) { display: none; }
 .ibx[data-show="question"] .ib-li[data-kind="question"], .ibx[data-show="launch"] .ib-li[data-kind="launch"],
 .ibx[data-show="patch"] .ib-li[data-kind="patch"], .ibx[data-show="failed"] .ib-li[data-kind="failed"],

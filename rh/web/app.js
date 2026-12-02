@@ -964,6 +964,24 @@ function codeCopies() {
   }
 }
 document.addEventListener('rh:page', codeCopies);
+// Compare the queue after each refresh with the state already shown on the page.
+let jobStates = new Map();
+function announceJobStates() {
+  const now = new Map();
+  const said = [];
+  for (const row of $$('.side .row[data-key^="job:"]')) {
+    const key = row.dataset.key, state = $('svg.st', row).getAttribute('aria-label');
+    now.set(key, state);
+    if (jobStates.has(key) && jobStates.get(key) !== state) {
+      const name = $('.name', row);
+      said.push((name.dataset.full || name.textContent.trim()) + ': ' + state);
+    }
+  }
+  jobStates = now;
+  if (said.length) $('#rh-status').textContent = said.join('. ');
+}
+announceJobStates();
+document.addEventListener('rh:page', announceJobStates);
 codeCopies();
 
 // ───────── ⌘K: Raycast's window ─────────
@@ -1243,11 +1261,12 @@ document.addEventListener('invalid', e => {
   if (options) options.open = true;
 }, true);
 
-const items = () => $($('.ibx') && !$('.app').classList.contains('side-open') ? '.ibx' : '.side .jobs')
+const items = link => (link ? link.closest('.jobs, .ibx')
+  : $($('.ibx') && !$('.app').classList.contains('side-open') ? '.ibx' : '.side .jobs'))
   ?.querySelectorAll('a.item, a.ib');
-function move(step) {
-  if (compact.matches && sidebarToggle && !$('.ibx') && !$('.app').classList.contains('side-open')) setSidebar(true);
-  const list = Array.from(items() || []).filter(el => el.getClientRects().length || el.parentElement.getClientRects().length);
+function move(step, link) {
+  if (!link && compact.matches && sidebarToggle && !$('.ibx') && !$('.app').classList.contains('side-open')) setSidebar(true);
+  const list = Array.from(items(link) || []).filter(el => el.getClientRects().length || el.parentElement.getClientRects().length);
   if (!list.length) return;
   const cur = document.activeElement && document.activeElement.closest('a.item, a.ib');
   let i = list.indexOf(cur);
@@ -1413,8 +1432,12 @@ document.addEventListener('keydown', e => {
   const row = t.closest && t.closest('.row, .ib-li');
   const act = k => (row && row.querySelector('[data-k="' + k + '"]')) || $('.pane [data-k="' + k + '"]');
   const inbox = $('.nav a[href^="/inbox"]');
-  if (e.key === 'j' || e.key === 'ArrowDown') move(1);
-  else if (e.key === 'k' || e.key === 'ArrowUp') move(-1);
+  // Arrows stay within the focused list, or scroll a diff or log as usual.
+  const arrow = e.key === 'ArrowDown' || e.key === 'ArrowUp';
+  const link = arrow && t.closest?.('.side .jobs a.item, .ibx a.ib');
+  if (arrow && !link) return;
+  if (e.key === 'j' || e.key === 'ArrowDown') move(1, link);
+  else if (e.key === 'k' || e.key === 'ArrowUp') move(-1, link);
   else if (e.key === '/') {
     const f = $('[data-lane-filter]');
     if (f) { f.focus(); f.select(); } else return;
@@ -2494,8 +2517,10 @@ if (window.ResizeObserver) {
   });
 }
 if (document.fonts) document.fonts.ready.then(fitNames);
-// a preview folded away has no height to measure until it opens
-document.addEventListener('toggle', e => { if (e.target.matches && e.target.matches('.file-preview')) fadeAll(); }, true);
+// A file preview or diff folded away has no height to measure until it opens.
+document.addEventListener('toggle', e => {
+  if (e.target.matches?.('.file-preview, [data-region="j-diff"] > details')) fadeAll();
+}, true);
 fadeAll();
 
 // A follow-up opens on its own turn, under the earlier ones, once per visit; live refreshes leave the scroll alone.

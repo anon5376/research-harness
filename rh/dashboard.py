@@ -838,6 +838,24 @@ def _left(seconds):
     return f"~{(seconds + 1800) // 3600} h left" if seconds >= 3600 else f"~{_duration(seconds)} left"
 
 
+def _elapsed(now, start):
+    return _duration(now - start)
+
+
+def _estimate(now, start, done, total, late):
+    rest = (now - start) * (total - done) / done
+    return f"ends ~{_clock(now + rest, now)}" if late else _left(rest)
+
+
+def _poll_time(ctx, formatter, *args):
+    text = _text(formatter(ctx["now"], *args))
+    clocks = ctx.get("poll_clocks")
+    if clocks is None:
+        return text
+    clocks.append((formatter, args))
+    return f'<span data-poll-time="{len(clocks) - 1}">{text}</span>'
+
+
 def _hidden(ctx, fields):
     back = [("next", ctx["back"])] if ctx.get("back") else []
     return "".join(f'<input type="hidden" name="{name}" value="{_text(value)}">'
@@ -1430,10 +1448,9 @@ def _kv(key, value, tone=""):
     return f'<div class="kv{" " + tone if tone else ""}"><span>{key}</span><b>{value}</b></div>'
 
 
-def _host(view, ctx):
+def _host(host):
     """This Mac at the sidebar foot: load and memory pressure as rh serve read them, and, only when they hold a heavy
     job back, that heavy jobs wait and that the heavy lease is in use."""
-    host = view.get("host")
     if not isinstance(host, dict):
         return ""
     if host.get("error"):
@@ -1654,7 +1671,7 @@ def _coord(view, ctx, jobs):
         gap, hour = pace.get("min_gap_s", 60), pace.get("max_per_hour", 20)
         parts.append(f'<h2 class="side-h">Codex cloud</h2><p class="more">New tasks at least {_text(gap)} s apart, '
                      f'at most {_text(hour)} an hour.</p><div class="btns">{cloud}</div>')
-    parts.append(_host(view, ctx))
+    parts.append(_host(view.get("host")))
     if seats:
         rows = []
         for seat in seats:
@@ -2417,7 +2434,7 @@ def _swarm_again(ctx, runs):
 def _swarm_card(ctx, runs, checks=None, kept=None, stats=None, final=None):
     """A swarm's runs on its judge's page: each run's model, state, time, diff size, check verdict and first
     answer line, linked to its page; a judge that combined them gets the kept work's check verdict in the head."""
-    now, items = ctx["now"], []
+    items = []
     checks = checks if isinstance(checks, dict) else {}
     stats = stats if isinstance(stats, dict) else {}
     final = final if isinstance(final, str) else ""
@@ -2426,8 +2443,8 @@ def _swarm_card(ctx, runs, checks=None, kept=None, stats=None, final=None):
         st = ctx["states"].get(rid) or "waiting"
         word = "Done" if st == "done" else _STATES.get(st, (st,))[0]
         start, end = m.get("started"), m.get("updated")
-        took = _text(_duration(end - start) if st not in (*_LIVE, *_PRE) and _number(start) and _number(end)
-                     else _duration(now - start) if st in _LIVE and _number(start) else "")
+        took = (_text(_duration(end - start)) if st not in (*_LIVE, *_PRE) and _number(start) and _number(end)
+                else _poll_time(ctx, _elapsed, start) if st in _LIVE and _number(start) else "")
         model = _names([m["model"]]) if m.get("model") else rid
         said = str(m.get("said") or "")
         pair = stats.get(rid)
@@ -2479,7 +2496,7 @@ def _team_card(ctx, jid):
     manager's agents, every one with its state and time. Wires join each agent to whoever judges it; team.js draws
     them, flowing while that agent works, and lights the path of the work each judge kept up to the lead. A flat
     swarm (every run under the lead works) has no tree: its runs card says it all."""
-    swarms, now = ctx.get("swarms") or {}, ctx["now"]
+    swarms = ctx.get("swarms") or {}
     runs = swarms.get(jid) or []
     if not any(swarms.get(r) for r in runs):
         return ""
@@ -2495,7 +2512,7 @@ def _team_card(ctx, jid):
         short = rid.rsplit(".", 1)[-1]
         role = _TEAM_ROLE.get(short) or ("Manager" if re.fullmatch(r"m\d+", short) and swarms.get(rid) else "Agent")
         start, end = m.get("started"), m.get("updated")
-        took = (_duration(now - start) if tone == "live" and _number(start) else
+        took = (_poll_time(ctx, _elapsed, start) if tone == "live" and _number(start) else
                 _duration(end - start) if tone in ("done", "fail") and _number(start) and _number(end) else "")
         word = "" if tone == "done" else _STATES.get(st, (st,))[0]
         model = _names([m["model"]]) if m.get("model") else short
@@ -2503,7 +2520,7 @@ def _team_card(ctx, jid):
         cls = f"lt-n s-{tone}" + (" kept" if kept_by_up else "")
         inner = (f'{_ring(st, "red" if st in _FAILED else None)}<span class="lt-r">{_text(role)}'
                  f'<span class="mono"> {_text(short)}</span></span><span class="lt-m">{_text(model)}</span>'
-                 f'<span class="lt-t">{_SEP_HTML.join(_text(x) for x in (word, took) if x)}</span>')
+                 f'<span class="lt-t">{_SEP_HTML.join(x for x in (_text(word), took) if x)}</span>')
         attrs = f' data-lt="{_text(rid)}" data-up="{_text(up)}" data-tone="{tone}"'
         head = (f'<a class="{cls}" href="{_url(ctx, "/job/" + rid)}" data-nav{attrs}>{inner}</a>' if ctx["live"]
                 else f'<div class="{cls}"{attrs}>{inner}</div>')
@@ -2732,9 +2749,8 @@ def _job_pane(opened, jobs, ctx, feedback, view):
         status_line.append(f'<span class="num">{done_n:,} / {total:,}</span>')  # as finished logs write 2,400
         spent = now - started_at if _number(started_at) else 0
         if spent > 30 and done_n < total:
-            rest = spent * (total - done_n) / done_n
             # past its limit, 'N left' would read as budget left: it says when it should end instead
-            status_line.append(_text(f"ends ~{_clock(now + rest, now)}" if late else _left(rest)))
+            status_line.append(_poll_time(ctx, _estimate, started_at, done_n, total, late))
     quiet = failed and bad and len(status_line) > 1
     if quiet:  # the banner above says it failed, in red, and names the check: the line is the state and its time, grey
         if checks_at is not None:
@@ -3322,7 +3338,7 @@ def _sidebar(ctx, view, page, wait, queue):
     if live:
         foot = f'<div class="side-foot side-controls">{_coord(view, ctx, ctx["jobs"])}{tools}</div>'
     else:
-        foot = (f'<div class="side-foot">{_host(view, ctx)}<footer class="checks"><h2 class="side-h">Check loop</h2>'
+        foot = (f'<div class="side-foot">{_host(view.get("host"))}<footer class="checks"><h2 class="side-h">Check loop</h2>'
                 f'{_checks(view, ctx)}{tools}</footer></div>')
     grip = ('<div class="side-grip" role="separator" aria-orientation="vertical" aria-label="Resize the sidebar" '
             'tabindex="0"></div>') if live else ""
@@ -3627,6 +3643,7 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     named = opened["job"]["id"] if opened and isinstance(opened.get("job"), dict) else None
     back = f"/job/{named}" if named else "/new" if compose else None
     ctx = {"token": token, "live": live, "now": now, "scopes": scopes, "asks": asks, "can_add": can_add,
+           "poll_clocks": view.get("poll_clocks"),
            "workspace": view.get("workspace") or {},
            "states": states, "swarms": swarms,
            "swarm": view.get("swarm") if isinstance(view.get("swarm"), dict) else {},
@@ -3739,6 +3756,9 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
         head, extra, style = "", "", STYLE if styled else PLAIN
     live_marker = ' data-live-app' if live else ''
     build = f' data-build="{BUILD}{"" if styled else "-plain"}"' if live else ''
+    revision = (f' data-revision="{_text(view["revision"])}"'
+                f' data-revision-expiry="{_text(view.get("revision_expiry", 0))}"'
+                if live and view.get("revision") else "")
     hidden_models = f' data-hidden-models="{_text(json.dumps(view.get("hidden_models", [])))}"' if live else ''
     field = ('<canvas class="bg-field" aria-hidden="true"></canvas>'
              '<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="lg-lens" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#fff" result="box"/><feGaussianBlur in="box" stdDeviation="18" result="soft"/><feColorMatrix in="soft" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1" result="field"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 0 0  -1 0 1  0 0 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gx"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 -1 0  0 0 0  0 1 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gy"/><feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0.5  0 0 0 0 1" result="rx"/><feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="ry"/><feComposite in="rx" in2="ry" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter></svg>') if live and styled else ''
@@ -3751,7 +3771,7 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
             f'{head}<style>{style}</style>\n</head>\n<body data-now="{now:.3f}" data-open="{_text(page)}" '
             f'data-here="{_text("job:" + named if named else "")}" '
             f'data-pace="{pace}" data-jobs="{1 if jobs else 0}" data-background="{preset}" data-tint="{tint}"'
-            f'{build}{hidden_models}>\n'
+            f'{build}{hidden_models}{revision}>\n'
             f'<div class="app">{sidebar_toggle}{side}<main class="pane" data-pane="{_text(page)}" '
             f'tabindex="-1">{pane}</main></div>\n'
             f'{extra}</body>\n</html>\n')

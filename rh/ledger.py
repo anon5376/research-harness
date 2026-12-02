@@ -60,11 +60,12 @@ class LedgerError(Exception):
 
 
 class Ledger:
-    def __init__(self, path, clock=time.time):
+    def __init__(self, path, clock=time.time, *, check_same_thread=True):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
-        self.db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        self.db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None,
+                                  check_same_thread=check_same_thread)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=10000")

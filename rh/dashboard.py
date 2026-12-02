@@ -2619,7 +2619,7 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     acts = []
     if ctx["live"] and not finished and not entry.mine:
         acts.append(_pause(ctx, jid))
-    if ctx["live"] and state in ("running", "stalled", "collecting") and (job.get("route") == "local-shell" or kind == "local-shell"):
+    if ctx["live"] and state in ("running", "stalled") and (job.get("route") == "local-shell" or kind == "local-shell"):
         acts.append(_kill(ctx, jid, job.get("external_id")))
     if ctx["live"] and state in (*_PRE, "stalled") and not finished:  # the states rh job cancel accepts
         acts.append(_cancel(ctx, jid, stalled=state == "stalled"))

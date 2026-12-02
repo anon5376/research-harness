@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -39,13 +40,15 @@ def start(run_dir, cwd, command, heavy=False, lease_cfg=None, python=sys.executa
 
 
 def poll(run_dir, pid):
-    """{'state': 'exited', 'exit': n} | {'state': 'running'} | {'state': 'vanished'} (dead, no exit record)."""
+    """Read a saved exit, or report running, orphaned (POSIX group still working), or vanished."""
     f = Path(run_dir) / "exit"
     if f.is_file():
         return {"state": "exited", "exit": int(f.read_text(encoding="utf-8").strip())}
     if _alive(pid):
         return {"state": "running"}
     if not f.is_file():
+        if os.name != "nt" and pid and pid > 0 and not _group_stopped(pid, 0):
+            return {"state": "orphaned"}
         return {"state": "vanished"}
     return {"state": "exited", "exit": int(f.read_text(encoding="utf-8").strip())}
 
@@ -64,38 +67,65 @@ def read_log(run_dir, tail_lines=None):
     return lines[-tail_lines:] if tail_lines and tail_lines > 0 else lines
 
 
+@contextmanager
+def control_lock(run_dir):
+    """Serialize a kill and its receipt with collection of the same local run."""
+    from rh import oslock
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    fd = oslock.try_lock(run_dir / "control.lock")
+    try:
+        yield
+    finally:
+        oslock.unlock(fd)
+
+
 def terminate(run_dir, pid, grace=2.0):
-    """Terminate a detached local-shell process group cleanly (SIGTERM -> grace -> SIGKILL)."""
-    run_dir = Path(run_dir)
-    if not pid or not _alive(pid):
+    """Stop a live local command. Only the runner publishes a command exit record."""
+    exit_file = Path(run_dir) / "exit"
+    if not pid or pid < 0 or exit_file.is_file() or not _alive(pid):
         return {"killed": False, "was_alive": False}
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        result = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        if result.returncode:
+            raise OSError(f"taskkill failed for runner {pid} (exit {result.returncode})")
         exit_code = -9
     else:
-        exit_code = -signal.SIGTERM
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        exit_code = None
+        for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 1.0)):
             try:
                 os.killpg(pid, sig)
             except ProcessLookupError:
                 break
-            except PermissionError:
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    break
-            deadline = time.monotonic() + (grace if sig == signal.SIGTERM else 1.0)
-            while time.monotonic() < deadline and _alive(pid):
-                time.sleep(0.05)
-            if not _alive(pid):
-                exit_code = -int(sig)
+            exit_code = -int(sig)
+            if _group_stopped(pid, wait):
                 break
-    exit_file = run_dir / "exit"
-    if run_dir.is_dir() and not exit_file.is_file():
-        tmp = run_dir / "exit.tmp"
-        tmp.write_text(str(exit_code), encoding="utf-8")
-        tmp.replace(exit_file)
+        else:
+            raise OSError(f"process group {pid} is still active after SIGKILL")
+        if exit_code is None:
+            return {"killed": False, "was_alive": False}
+    # A natural exit published during the signal race still belongs to the command.
+    if exit_file.is_file():
+        return {"killed": False, "was_alive": True}
     return {"killed": True, "was_alive": True, "exit": exit_code}
+
+
+def _group_stopped(pid, timeout):
+    """Wait up to timeout seconds for every member of a POSIX group to stop executing."""
+    deadline = time.monotonic() + timeout
+    while True:
+        # A group's leader can exit before its workers. Read membership without signalling a stale group.
+        try:
+            rows = subprocess.check_output(["ps", "-A", "-o", "pgid=,stat="], encoding="utf-8", timeout=2)
+        except subprocess.SubprocessError as error:
+            raise OSError(f"could not check process group {pid}") from error
+        members = (line.split() for line in rows.splitlines() if line.strip())
+        if not any(group == str(pid) and not state.startswith("Z") for group, state in members):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.1))
 
 
 def _alive(pid):

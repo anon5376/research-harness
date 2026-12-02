@@ -1,4 +1,5 @@
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -6,9 +7,11 @@ import unittest
 from pathlib import Path
 
 from rh import config, contract
+from rh.adapters import local_shell
 from rh.adapters.codex_cloud import RouteUnavailable
 from rh.ledger import Ledger
 from rh.supervisor import Supervisor
+from tests.test_lease import wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPS = contract.load_caps(ROOT / "caps.toml")
@@ -140,6 +143,33 @@ class SupervisorTest(unittest.TestCase):
         # recovered to running with the recorded pid, then found dead: aborted is only reachable from running
         self.assertEqual((self.led.job("l1")["state"], self.led.job("l1")["external_id"]), ("aborted", "999999"))
         self.assertEqual(cloud.launches, [], "recovery never relaunches")
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_runner_loss_keeps_the_run_open_until_its_command_finishes(self):
+        cmd = [sys.executable, "-c", "import time; from pathlib import Path\n"
+               "Path('started').touch()\nwhile not Path('release').exists(): time.sleep(.02)\n"
+               "print('final output')"]
+        self.led.add_job(contract.normalize({"id": "orphan", "kind": "local-shell", "brief": "Wait", "command": cmd}))
+        sup = self.sup(None)
+        sup.tick()
+        pid = int(self.led.job("orphan")["external_id"])
+        work = self.home / "runs" / "orphan"
+        run = self.home / "jobs" / "orphan"
+        try:
+            self.assertTrue(wait_for((work / "started").exists, 5))
+            os.kill(pid, signal.SIGKILL)
+            self.assertTrue(wait_for(lambda: not local_shell._alive(pid), 5))
+            sup.tick()
+            self.assertEqual(self.led.job("orphan")["state"], "collecting")
+            self.assertIsNone(self.led.receipt("orphan"))
+            (work / "release").touch()
+            self.assertTrue(wait_for(lambda: local_shell.poll(run, pid)["state"] == "vanished", 5))
+            sup.tick()
+            self.assertEqual(self.led.job("orphan")["state"], "aborted")
+            self.assertEqual(self.led.receipt("orphan")["log_tail"], ["final output"])
+        finally:
+            (work / "release").touch()
+            wait_for(lambda: local_shell.poll(run, pid)["state"] in ("exited", "vanished"), 5)
 
     def test_one_broken_job_does_not_stop_the_others(self):
         cloud = FakeCloud(self.clock)

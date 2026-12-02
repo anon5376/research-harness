@@ -245,9 +245,27 @@ class GateTest(HarnessCase):
         self.assertEqual(self.led.job("j1")["state"], "collecting")
         self.assertEqual(self.led.job("j1")["detail"], "gate waiting for the heavy lease")
         self.assertIsNone(self.led.receipt("j1"))
+        # A collecting job retains its former runner's PID while it waits for the gate.
+        with patch("rh.cli.local_shell.terminate", side_effect=AssertionError("signalled a collecting job")) as terminate:
+            rc, _, err = self.invoke("job", "kill", "j1", "--reason", "stop")
+            self.assertEqual(rc, 1)
+            self.assertIn("collecting", err)
+            terminate.assert_not_called()
         with patch("rh.supervisor.lease.run", return_value=0):
             self.s._poll_local(self.led.job("j1"), {"finished": 0})
         self.assertEqual(self.led.job("j1")["state"], "done")
+
+    def test_late_kill_preserves_finished_command_before_its_first_poll(self):
+        self.local_exited(code=23)
+        # The recorded exit is authoritative even if the stored PID now looks live.
+        self.led.set_state("j1", "running", external_id="123")
+        with patch("rh.cli.local_shell._alive", side_effect=AssertionError("probed a stale PID")) as alive:
+            rc, _, _ = self.invoke("job", "kill", "j1", "--reason", "late click")
+            self.assertEqual(rc, 1)
+            alive.assert_not_called()
+        self.s._poll_local(self.led.job("j1"), {"finished": 0})
+        self.assertEqual(self.led.job("j1")["state"], "failed")
+        self.assertEqual(self.led.receipt("j1")["checks"][0]["exit"], 23)
 
     @unittest.skipIf(os.name == "nt" and not shutil.which("sh"), "POSIX only: gates need Git sh")
     def test_nonheavy_gate_uses_job_timeout_and_records_exit_124(self):

@@ -13,7 +13,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from rh import __version__, bundle, chat, collect, config, contract, envspec, format as fmt, gitx, lease, protocol, seats
+from rh import __version__, bundle, chat, collect, config, contract, envspec, format as fmt, gitx, lease, oslock, protocol, seats
 from rh.adapters import local_shell
 from rh.ledger import LIVE, TERMINAL, Ledger, LedgerError
 
@@ -218,21 +218,25 @@ def cmd_job(args, cfg):
         j = led.job(args.id)
         if not j:
             raise ValueError(f"no job {args.id}")
-        if j["state"] not in ("running", "stalled", "collecting"):
+        if j["state"] not in ("running", "stalled"):
             raise ValueError(f"{args.id} is {j['state']}; only a live running/stalled job can be killed")
         if j["route"] != "local-shell":
             raise ValueError(f"{args.id} runs on {j['route'] or j['kind']}; kill only terminates local-shell processes")
         run_dir = Path(cfg["home"]) / "jobs" / args.id
         pid = int(j["external_id"] or 0)
-        killed = local_shell.terminate(run_dir, pid)
-        now = time.time()
-        led.finish(args.id, "cancelled", {
-            "route": j["route"] or "local-shell", "checks": [],
-            "model_requested": j["spec"].get("model", {}).get("requested"), "model_served": None,
-            "started": j.get("started"), "ended": now, "detail": args.reason,
-            "killed": True, "was_alive": killed["was_alive"],
-            "log_tail": local_shell.tail(run_dir),
-        })
+        try:
+            with local_shell.control_lock(run_dir):
+                current = led.job(args.id)
+                if current["state"] not in ("running", "stalled"):
+                    raise ValueError(f"{args.id} is {current['state']}; its runner cannot be killed")
+                killed = local_shell.terminate(run_dir, pid)
+                if not killed["killed"]:
+                    raise ValueError(f"{args.id}'s runner has ended; run a supervisor check to collect the result")
+                led.finish(args.id, "cancelled", collect.receipt(
+                    j, "local-shell", [], ended=time.time(), detail=args.reason, killed=True,
+                    was_alive=killed["was_alive"], log_tail=local_shell.tail(run_dir)))
+        except oslock.Locked:
+            raise ValueError(f"{args.id} is already being stopped or collected") from None
         for i in led.inbox():
             if i["job"] == args.id:
                 led.inbox_resolve(i["id"], "Job killed")

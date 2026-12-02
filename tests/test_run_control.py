@@ -3,6 +3,7 @@ rh job kill, rh logs --json (stream-json), rh job fork/resume, and supervisor li
 import io
 import json
 import os
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -10,10 +11,12 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from rh import cli, contract, ledger
 from rh.adapters import local_shell
 from rh.supervisor import Supervisor
+from tests.test_lease import wait_for
 
 
 def _cfg(home: Path, repo: Path):
@@ -60,6 +63,39 @@ class LedgerMigrationTests(unittest.TestCase):
 
 
 class RunControlAndLogsTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_refused_group_signal_stops_without_a_pid_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(local_shell, "_alive", return_value=True), \
+                patch.object(os, "killpg", side_effect=PermissionError("denied")) as group_signal, \
+                patch.object(os, "kill") as pid_signal:
+            with self.assertRaises(PermissionError):
+                local_shell.terminate(Path(tmp), 123, grace=0)
+            group_signal.assert_called_once_with(123, signal.SIGTERM)
+            pid_signal.assert_not_called()
+            self.assertFalse((Path(tmp) / "exit").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_terminate_waits_for_a_child_that_ignores_term(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cmd = [sys.executable, "-c",
+                   "import fcntl, signal, time; from pathlib import Path; "
+                   "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                   "f = open('writing', 'w'); fcntl.flock(f, fcntl.LOCK_EX); "
+                   "Path('ready').touch(); end = time.monotonic() + 10\n"
+                   "while not Path('release').exists() and time.monotonic() < end: time.sleep(.02)"]
+            pid = local_shell.start(root, root, cmd)
+            try:
+                self.assertTrue(wait_for((root / "ready").is_file, 5))
+                self.assertTrue(local_shell.terminate(root, pid, grace=0.1)["killed"])
+                with (root / "writing").open() as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                (root / "release").touch()
+                wait_for(lambda: local_shell.poll(root, pid)["state"] in ("exited", "vanished"), 5)
+
     def test_kill_terminates_live_local_job_and_records_cancelled_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
@@ -84,20 +120,24 @@ class RunControlAndLogsTests(unittest.TestCase):
                 j = led.job("sleeper")
                 self.assertEqual(j["state"], "running")
                 pid = int(j["external_id"])
-                led.close()
+                self.assertTrue(wait_for(lambda: "tick" in local_shell.tail(home / "jobs" / "sleeper"), 5))
+                terminate = local_shell.terminate
 
-                # Give runner a moment to print 'tick'
-                time.sleep(0.25)
+                def stop_while_polling(*args):
+                    outcome = terminate(*args)
+                    # The independent supervisor polls after the signal but before the CLI saves its receipt.
+                    sup.tick()
+                    return outcome
 
                 buf = io.StringIO()
-                with redirect_stdout(buf):
+                with redirect_stdout(buf), patch.object(local_shell, "terminate", side_effect=stop_while_polling):
                     rc = cli.main(["job", "kill", "sleeper", "--reason", "stop runaway"])
                 self.assertEqual(rc, 0)
                 self.assertIn("killed sleeper", buf.getvalue())
 
-                led = ledger.Ledger(home / "ledger.db")
                 j2 = led.job("sleeper")
                 rec = led.receipt("sleeper")
+                self.assertEqual(led.inbox(), [])
                 led.close()
                 self.assertEqual(j2["state"], "cancelled")
                 self.assertTrue(rec.get("killed"))

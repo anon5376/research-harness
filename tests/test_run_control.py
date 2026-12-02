@@ -8,10 +8,11 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from rh import cli, contract, ledger
+from rh import cli, collect, contract, ledger
 from rh.adapters import local_shell
 from rh.supervisor import Supervisor
 
@@ -120,7 +121,9 @@ class RunControlAndLogsTests(unittest.TestCase):
                     "id": "demo",
                     "kind": "local-shell",
                     "brief": "Say hello",
-                    "command": [sys.executable, "-c", "print('line-1'); print('line-2')"],
+                    "write_root": "reports/original/",
+                    "command": [sys.executable, "-c", "print('line-1'); print('line-2')",
+                                "agent.py", "codex", "binary", "repo", "ordinary command arguments"],
                 })
                 led.add_job(spec)
                 sup = Supervisor(led, _cfg(home, Path(tmp)))
@@ -171,11 +174,57 @@ class RunControlAndLogsTests(unittest.TestCase):
                 self.assertEqual(fjob["spec"]["prior"], "demo")
                 self.assertEqual(rjob["parent_id"], "demo")
                 self.assertEqual(rjob["relation"], "resume")
+                self.assertEqual(fjob["spec"]["write_root"], "runs/demo-fork/")
+                self.assertEqual(rjob["spec"]["write_root"], "runs/demo-resume/")
+                self.assertEqual(fjob["spec"]["command"], spec["command"])
             finally:
                 if old_env is None:
                     os.environ.pop("RH_HOME", None)
                 else:
                     os.environ["RH_HOME"] = old_env
+
+    def test_agent_fork_passes_each_follow_up_and_its_immediate_parent_to_the_worker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RH_HOME=tmp):
+            home = Path(tmp).resolve()
+            worker = str(Path(cli.__file__).with_name("agent.py"))
+            command = [sys.executable, worker, "codex", "codex", tmp, "First request", "--model", "m"]
+            with closing(ledger.Ledger(home / "ledger.db")) as led, redirect_stdout(io.StringIO()):
+                led.add_job(contract.normalize({"id": "original", "kind": "local-shell", "brief": "First request",
+                                                "command": command, "write_root": "reports/first/"}))
+                self.assertEqual(cli.main(["job", "fork", "original", "--id", "second", "--changed", "Add two"]), 0)
+                self.assertEqual(cli.main(["job", "fork", "second", "--id", "third", "--changed", "Add three"]), 0)
+                for job, parent_root, changes in (("second", "reports/first", ["Add two"]),
+                                                  ("third", "runs/second", ["Add two", "Add three"])):
+                    spec = led.job(job)["spec"]
+                    with self.subTest(job=job, field="brief"):
+                        expected = "First request" + "".join("\n\nFollow-up: " + change for change in changes)
+                        self.assertEqual((spec["brief"], spec["command"][5]), (expected, expected))
+                    with self.subTest(job=job, field="worker options"):
+                        self.assertEqual(spec["command"][6:], ["--model", "m", "--prior", str(home / parent_root)])
+
+    def test_follow_waits_for_a_complete_line_and_flushes_the_last_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RH_HOME=tmp):
+            home = Path(tmp)
+            log = home / "jobs" / "chunks" / "out.log"
+            log.parent.mkdir(parents=True)
+            log.write_bytes(b"older\nstart \xc3")
+            with closing(ledger.Ledger(home / "ledger.db")) as led:
+                led.add_job(contract.normalize({"id": "chunks", "kind": "local-shell", "brief": "Write chunks",
+                                                "command": ["echo", "chunks"]}))
+                for state in ("ready", "launching", "running"):
+                    led.set_state("chunks", state)
+
+                def finish(_delay):
+                    with log.open("ab") as file:
+                        file.write(b"\xa9nd\nlast")
+                    led.finish("chunks", "done", collect.receipt(led.job("chunks"), "local-shell", []))
+
+                out = io.StringIO()
+                with patch("rh.cli.time.sleep", side_effect=finish), redirect_stdout(out):
+                    self.assertEqual(cli.main(["logs", "chunks", "--follow", "--json", "--tail", "1"]), 0)
+                records = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertEqual([r["line"] for r in records if r["type"] == "log"], ["start énd", "last"])
+                self.assertEqual(records[-1]["type"], "result")
 
     def test_supervisor_pre_launch_hook_veto_holds_job_and_no_hooks_bypasses(self):
         with tempfile.TemporaryDirectory() as tmp:

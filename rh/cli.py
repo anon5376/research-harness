@@ -250,14 +250,21 @@ def cmd_job(args, cfg):
         spec["id"] = base_id
         spec["revision"] = int(old.get("revision") or 1) + 1
         spec["prior"] = old["id"]
-        spec["changed"] = (args.changed or "").strip() or f"{args.job_cmd} of {old['id']}"
-        if old_root == f"runs/{old['id']}/":
-            spec["write_root"] = f"runs/{base_id}/"
-        if spec["kind"] == "local-shell" and isinstance(spec.get("command"), list):
-            cmd = list(spec["command"])
-            if any(Path(str(a)).name == "agent.py" for a in cmd) and "--prior" not in cmd:
-                cmd += ["--prior", str(Path(cfg["home"]) / old_root.rstrip("/"))]
-            spec["command"] = cmd
+        changed = args.changed.strip()
+        spec["changed"] = changed or f"{args.job_cmd} of {old['id']}"
+        follow_up = "\n\nFollow-up: " + changed if changed else ""
+        if changed:
+            spec["brief"] = spec["brief"].rstrip() + follow_up
+        spec["write_root"] = f"runs/{base_id}/"
+        if spec["kind"] == "local-shell":
+            home = Path(cfg["home"])
+            parent = (home / old_root).resolve()
+            child = (home / spec["write_root"]).resolve()
+            if not all(root != home and root.is_relative_to(home) for root in (parent, child)):
+                raise ValueError("both output folders must be inside the harness home")
+            if child.is_relative_to(parent) or parent.is_relative_to(child):
+                raise ValueError("the new output folder overlaps the parent's output folder")
+            _continue_worker(spec["command"], parent, follow_up)
         spec = contract.normalize(spec)
         sha = old.get("pinned_sha") if spec["kind"] == "codex-cloud" else None
         led.add_job(spec, pinned_sha=sha, parent_id=old["id"], relation=args.job_cmd)
@@ -286,6 +293,25 @@ def cmd_job(args, cfg):
     return 0
 
 
+def _continue_worker(command, parent, follow_up):
+    """Update a Python agent.py invocation in place. Leave ordinary shell commands and their arguments alone."""
+    if not Path(command[0]).name.lower().startswith(("python", "pypy")):
+        return
+    for i, arg in enumerate(command[1:-4], start=1):
+        if arg.startswith("-") and arg not in ("-c", "-m"):
+            continue
+        if Path(arg).name != "agent.py" or command[i + 1] not in ("claude", "codex", "devin"):
+            return
+        brief = i + 4  # agent.py PROVIDER BINARY REPO BRIEF [OPTIONS...]
+        if follow_up:
+            command[brief] = command[brief].rstrip() + follow_up
+        if "--prior" in command[brief + 1:-1]:
+            command[command.index("--prior", brief + 1) + 1] = str(parent)
+        else:
+            command.extend(["--prior", str(parent)])
+        return
+
+
 def _next_lineage_id(led, parent_id, relation):
     prefix = f"{parent_id}.{relation}"
     for n in range(1, 1000):
@@ -305,7 +331,7 @@ def cmd_logs(args, cfg):
         return 1
     run_dir = Path(cfg["home"]) / "jobs" / args.id
     seen_seq = 0
-    seen_lines = 0
+    seen_lines = None
 
     def emit(obj):
         print(json.dumps(obj, sort_keys=True, default=str), flush=True)
@@ -317,16 +343,20 @@ def cmd_logs(args, cfg):
                 seen_seq = ev["seq"]
                 emit({"type": "event", "job": args.id, "seq": ev["seq"], "ts": ev["ts"],
                       "kind": ev["kind"], "data": ev["data"]})
-        lines = local_shell.read_log(run_dir)
-        if seen_lines == 0 and args.tail and args.tail > 0 and len(lines) > args.tail:
-            seen_lines = len(lines) - args.tail
-        for line in lines[seen_lines:]:
+        finished = not args.follow or cur["state"] in TERMINAL
+        lines = local_shell.read_log(run_dir, keepends=True)
+        if seen_lines is None:
+            seen_lines = max(0, len(lines) - args.tail) if args.tail > 0 else 0
+        if not finished and lines and not lines[-1].endswith("\n"):
+            lines.pop()  # the worker can still append to this line
+        for raw in lines[seen_lines:]:
+            line = raw.splitlines()[0]
             if args.json:
                 emit({"type": "log", "job": args.id, "line": line})
             else:
                 print(line, flush=True)
         seen_lines = len(lines)
-        if not args.follow or cur["state"] in TERMINAL:
+        if finished:
             if args.json and cur["state"] in TERMINAL:
                 rec = led.receipt(args.id)
                 emit({"type": "result", "job": args.id, "state": cur["state"],

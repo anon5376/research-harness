@@ -170,5 +170,34 @@ class CollectTest(unittest.TestCase):
             collect.land({**self.job(), "state": "failed"}, self.home)
 
 
+class SignInHintTest(unittest.TestCase):
+    agent = ["python3", "rh/agent.py", "codex", "/bin/codex", ".", "List the files"]
+    auth_line = "ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"
+
+    def collect(self, command, line, exit_code=1):
+        job = {"id": "a", "spec": {"command": command, "write_root": "runs/a/"}}
+        with tempfile.TemporaryDirectory() as cwd:
+            return collect.collect_local(job, exit_code, cwd, log_tail=[line, "no files changed"])
+
+    def test_unsigned_codex_failure_says_how_to_sign_in(self):
+        state, rec = self.collect(self.agent, self.auth_line)
+        self.assertEqual(state, "failed")
+        self.assertIn("codex login", rec["detail"])
+
+    def test_shell_failure_keeps_the_plain_exit_code(self):
+        state, rec = self.collect(["sh", "-c", "check-api"], self.auth_line)
+        self.assertEqual(state, "failed")
+        self.assertEqual(rec["detail"], "command exited 1")
+
+    def test_generic_401_keeps_the_plain_exit_code(self):
+        _, rec = self.collect(self.agent, "Request failed: 401 Unauthorized")
+        self.assertEqual(rec["detail"], "command exited 1")
+
+    def test_capacity_keeps_the_plain_exit_code(self):
+        state, rec = self.collect(self.agent, self.auth_line, exit_code=75)
+        self.assertEqual(state, "capacity")
+        self.assertEqual(rec["detail"], "command exited 75")
+
+
 if __name__ == "__main__":
     unittest.main()

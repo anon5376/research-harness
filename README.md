@@ -37,6 +37,31 @@ cd research-harness
 bin/rh serve    # opens the app on 127.0.0.1, token-protected
 ```
 
+The source checkout needs no package install. State lives in `~/.research-harness` unless you set `RH_HOME`. `bin/rh serve --port 0 --no-open` picks a free port and prints the URL for you to open.
+
+### your first job
+
+A shell job needs no account. On macOS or Linux, save this as `hello.toml` in the checkout:
+
+```toml
+id = "hello-01"
+kind = "local-shell"
+brief = "Write a file and check it."
+command = ["sh", "-c", "echo hello > hello.txt"]
+accept = "test -s hello.txt"     # the check that decides done
+```
+
+Keep `bin/rh serve` running. In a second terminal in the same checkout, use the same `RH_HOME` if you set one and run:
+
+```bash
+bin/rh job add hello.toml
+bin/rh status          # a few seconds later: hello-01  done  [passed]
+```
+
+Open **Write a file and check it** in the app. The job wrote `hello.txt` to `~/.research-harness/runs/hello-01/` (or `$RH_HOME/runs/hello-01/` if you set `RH_HOME`).
+
+Agent jobs from the app's composer require the selected agent's CLI. Sign in before you start a job. For GPT models, run `codex login`. For Claude, open `claude` and enter `/login`. For SWE-2, run `devin auth login`.
+
 ## what it does
 
 - **coding jobs on your Mac.** Pick Codex, Claude or Devin and describe what you want. The agent works on a throwaway clone of your repo, so your actual repo is never touched. You get its answer and a `changes.patch` to read before you keep anything.

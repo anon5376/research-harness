@@ -1468,6 +1468,21 @@ class ListsTest(unittest.TestCase):
         plain = re.search(r'data-region="ib-detail".*?</section>', inbox({**view, "fails": {}}), re.S).group(0)
         self.assertNotIn('class="fail-c"', plain)
 
+    def test_command_failure_guidance_is_visible_on_the_job_page_and_inbox(self):
+        guidance = "Agent authentication failed. In a terminal, run `codex login`, then run the job again."
+        detail = f"command exited 1. {guidance}"
+        command = ["python3", "/repo/rh/agent.py", "codex", "/bin/codex", "/repo", "Write the notes"]
+        row = {"id": "broke-job", "state": "failed", "detail": detail, "external_id": None}
+        view = {**live_view(), "inbox": [], "live": [], "not_started": [], "recent": [row],
+                "fails": {"broke-job": ["codex", 1, ""]}}
+        job_view = opened(view, "broke-job", kind="local-shell", spec={"command": command})
+        job_view["open"]["receipt"] = {"detail": detail, "checks": [{"cmd": " ".join(command), "exit": 1}]}
+        job_page = pane(dashboard.render(job_view, NOW, token=TOKEN))
+        for page, region in ((job_page, "j-fail"), (inbox(view), "ib-detail")):
+            with self.subTest(region=region):
+                banner = re.search(rf'data-region="{region}".*?</section>', page, re.S).group(0)
+                self.assertIn(guidance, text(banner))
+
     def test_the_inbox_opens_on_the_newest_job_that_waits_when_nothing_asks(self):
         page = inbox({**live_view(), "inbox": []})
         self.assertNotIn("No questions to answer.", page)
@@ -1902,6 +1917,7 @@ class DashboardTest(unittest.TestCase):
         self.assertRegex(dashboard.render(full_view(), NOW), r'<p class="empty no-jobs"[^>]* hidden><b>No jobs yet\.')
         # The live app with no jobs opens on the same form used after the first job.
         first = " ".join(Page(dashboard.render({**empty, "can_add": True}, NOW, token=TOKEN)).text)
+        self.assertIn("Describe one under New job and press the arrow.", first)
         for sentence in ("What are we building?", "What should the job do?"):
             self.assertIn(sentence, first)
         busy = " ".join(Page(dashboard.render(live_view(), NOW, token=TOKEN)).text)

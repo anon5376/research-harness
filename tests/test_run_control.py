@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -11,7 +12,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from rh import cli, contract, ledger
+from rh import cli, config, contract, ledger
 from rh.adapters import local_shell
 from rh.supervisor import Supervisor
 
@@ -30,6 +31,32 @@ def _cfg(home: Path, repo: Path):
 
 
 class LedgerMigrationTests(unittest.TestCase):
+    def test_job_show_finds_old_and_new_run_again_revisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "ledger.db"
+            parent = {"id": "first", "kind": "local-shell"}
+            rerun = {**parent, "id": "second", "revision": 2, "prior": "first"}
+            led = ledger.Ledger(db_path)
+            try:
+                led.add_job(parent)
+                # This is what an already upgraded ledger from before the backfill contains.
+                led.db.execute("INSERT INTO jobs(id,kind,state,spec,revision,created,updated) "
+                               "VALUES (?,?,'done',?,2,1,1)", ("second", "local-shell", json.dumps(rerun)))
+                led.db.execute("PRAGMA user_version=0")
+            finally:
+                led.close()
+            shown = subprocess.run([sys.executable, "-m", "rh", "job", "show", "first"],
+                                   env={**os.environ, "RH_HOME": tmp}, cwd=config.REPO, capture_output=True, text=True)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertEqual(json.loads(shown.stdout)["children"], ["second"])
+            led = ledger.Ledger(db_path)
+            try:
+                self.assertEqual(led.job("second")["parent_id"], "first")
+                led.add_job({**rerun, "id": "third", "revision": 3, "prior": "second"})
+                self.assertEqual([j["id"] for j in led.children("second")], ["third"])
+            finally:
+                led.close()
+
     def test_older_ledger_migrates_parent_id_and_relation_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "ledger.db"

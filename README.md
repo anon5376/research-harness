@@ -37,6 +37,17 @@ cd research-harness
 bin/rh serve    # opens the app on 127.0.0.1, token-protected
 ```
 
+To open saved history in **Chat**, import a copy of the v0.1 database or a T3 thread export into the same `RH_HOME` you use for `serve`.
+
+```bash
+bin/rh chat import v01 /path/to/workspace.sqlite
+snapshot_dir=$(mktemp -d)
+t3 thread show "$thread_id" --messages 200 --json > "$snapshot_dir/thread.json"
+bin/rh chat import t3 "$snapshot_dir/thread.json"
+```
+
+The import copies user and assistant text in order. Undated messages show their import time. A v0.1 media attachment gets a marker pointing you back to the original workspace. Trashed sessions are skipped. Importing the same session again preserves local edits. A T3 export contains the messages included by `thread show`.
+
 ## what it does
 
 - **coding jobs on your Mac.** Pick Codex, Claude or Devin and describe what you want. The agent works on a throwaway clone of your repo, so your actual repo is never touched. You get its answer and a `changes.patch` to read before you keep anything.

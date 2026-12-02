@@ -317,8 +317,18 @@ class Supervisor:
             self.led.set_state(jid, "held", f"hook veto: {hr.reason}")
             self._inbox("hook-veto", hr.reason, jid, "pre_launch hook blocked launch")
             return None
+        command = spec["command"]
+        script = 2 if command[1:2] == ["-I"] else 1
+        if len(command) >= script + 5 and Path(command[script]).name == "agent.py":
+            provider = command[script + 1]
+            mode = spec.get("permission_mode")
+            budget = spec.get("max_budget_usd")
+            if provider in ("claude", "codex", "devin") and mode not in (None, "workspace-edits"):
+                command = [*command, "--permission-mode", mode]
+            if provider == "claude" and budget is not None:
+                command = [*command, "--max-budget-usd", str(budget)]
         self.led.set_state(jid, "launching")
-        pid = local_shell.start(self.home / "jobs" / jid, self.home / spec["write_root"], spec["command"],
+        pid = local_shell.start(self.home / "jobs" / jid, self.home / spec["write_root"], command,
                                 heavy=spec["heavy"], lease_cfg=self.cfg["lease"])
         self.led.set_state(jid, "running", f"pid {pid}", route=LOCAL, external_id=str(pid), started=self.clock())
         return True

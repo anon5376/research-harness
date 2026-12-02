@@ -421,6 +421,19 @@ class Supervisor:
         p = local_shell.poll(run_dir, int(j["external_id"] or 0))
         if p["state"] == "running":
             return self._alive(j)
+        try:
+            with local_shell.control_lock(run_dir):
+                if self._same_state(j):
+                    self._collect_local(j, s, run_dir, p)
+        except oslock.Locked:
+            return  # job kill is stopping this run and saving its receipt
+
+    def _collect_local(self, j, s, run_dir, p):
+        if p["state"] == "orphaned":
+            detail = f"runner ended without an exit record. Waiting for remaining processes in group {j['external_id']} to exit"
+            if j["detail"] != detail:
+                self.led.set_state(j["id"], "collecting", detail)
+            return
         if p["state"] == "vanished":
             return self._finish(j, "aborted", collect.receipt(
                 j, LOCAL, [], detail="runner ended without an exit record", log_tail=local_shell.tail(run_dir)), s)

@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rh import config, contract
 from rh.adapters.codex_cloud import RouteUnavailable
@@ -140,6 +141,15 @@ class SupervisorTest(unittest.TestCase):
         # recovered to running with the recorded pid, then found dead: aborted is only reachable from running
         self.assertEqual((self.led.job("l1")["state"], self.led.job("l1")["external_id"]), ("aborted", "999999"))
         self.assertEqual(cloud.launches, [], "recovery never relaunches")
+
+    def test_local_claude_launch_forwards_contract_controls(self):
+        spec = local_spec("claude-plan", '["python3", "-I", "rh/agent.py", "claude", "claude", "repo", "Plan it.", '
+                          '"--model", "sonnet"]', 'permission_mode = "plan"\nmax_budget_usd = 0.5')
+        self.led.add_job(spec)
+        with patch("rh.supervisor.local_shell.start", return_value=12345) as start:
+            self.sup(FakeCloud(self.clock)).tick()
+        self.assertEqual(start.call_args.args[2],
+                         [*spec["command"], "--permission-mode", "plan", "--max-budget-usd", "0.5"])
 
     def test_one_broken_job_does_not_stop_the_others(self):
         cloud = FakeCloud(self.clock)

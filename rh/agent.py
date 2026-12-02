@@ -249,11 +249,12 @@ def main(argv):
         at = extra.index("--check")
         check, extra = extra[at + 1], extra[:at] + extra[at + 2:]
     perm_mode = "workspace-edits"
-    if "--permission-mode" in extra[:-1]:
+    # The supervisor appends contract controls after any options in the stored command.
+    while "--permission-mode" in extra[:-1]:
         at = extra.index("--permission-mode")
         perm_mode, extra = extra[at + 1], extra[:at] + extra[at + 2:]
     max_budget = None
-    if "--max-budget-usd" in extra[:-1]:
+    while "--max-budget-usd" in extra[:-1]:
         at = extra.index("--max-budget-usd")
         max_budget, extra = extra[at + 1], extra[:at] + extra[at + 2:]
     out = Path.cwd()

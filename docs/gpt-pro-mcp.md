@@ -17,13 +17,12 @@ and serves its health check on a random loopback port only.
 | tool | what it does | kind |
 |---|---|---|
 | `list_jobs` | GPT Pro jobs waiting for an answer (first 200) | read |
-| `get_job` | one waiting job's full brief, word for word | read |
+| `get_job` | one waiting job's model, input paths and up to 200,000 characters of its prompt | read |
 | `list_files` | the repo's files as committed at `HEAD`, up to 2,000 paths per call | read |
-| `read_file` | one committed file, in 200,000-character pages | read |
-| `submit_reply` | saves the answer and ends the job `done`; no check runs on it | write |
+| `read_file` | one committed UTF-8 file, in 200,000-character pages | read |
+| `submit_reply` | saves the answer and marks the job `done` without an acceptance check | write |
 
-Files are read from git's own copy at `HEAD`, so uncommitted edits, ignored files like `.env`, and anything a
-committed symlink points at never leave the machine. Commit what GPT Pro should see before you ask it.
+The server reads regular files from Git at `HEAD`, including any sensitive files tracked there. It skips symlinks and submodules. Review that commit before connecting the plugin.
 
 **Plans:** on ChatGPT Pro, custom MCP servers get read tools only, so `submit_reply` isn't offered. GPT Pro writes
 the answer in the chat and you paste it back with `rh chat reply <job> <file>` (or the app's reply box). On
@@ -42,7 +41,7 @@ Business, Enterprise and Edu it works, and ChatGPT asks before running it.
    bin/rh config set mcp.tunnel_id tunnel_<the rest of its id>
    ```
 3. **Create a Restricted API key** at [Platform → API keys](https://platform.openai.com/settings/organization/api-keys)
-   with only **Tunnels: Read** and **Tunnels: Use**. A key limited to that can't run models, so it can't spend.
+   with only **Tunnels: Read** and **Tunnels: Use**. Leave model endpoints disabled for this key.
    Copy it, then save it alone in a file only you can read. The `umask` makes a new file private before the key is
    written, and the `mv` replaces any older key file rather than writing into it with its old permissions:
    ```bash
@@ -52,8 +51,8 @@ Business, Enterprise and Edu it works, and ChatGPT asks before running it.
    ```bash
    bin/rh mcp --tunnel
    ```
-   It passes the key by file reference and clears tunnel-client's own environment settings, so the tunnel never
-   falls back to an `OPENAI_API_KEY` that can spend or to an endpoint set elsewhere. Raw HTTP logging stays off.
+   The harness passes the key by file reference, removes inherited tunnel settings including `OPENAI_API_KEY`,
+   and sets the OpenAI endpoint and raw HTTP logging flag explicitly.
    The log is `tunnel.log` in your harness home.
 5. **Add it in ChatGPT:** [Plugins](https://chatgpt.com/plugins) → **+** → **Add custom MCP server** → name it
    `research-harness` → Connection **Tunnel** → pick your tunnel → Authentication **No authentication** → tick
@@ -68,6 +67,5 @@ with `rh chat reply`.
 
 ## Limits worth knowing
 
-- OpenAI's tunnel gives each call 120 seconds and 10 MiB. A file over 8 MB is refused, and long files come in pages.
-- Anyone who can use the plugin in your ChatGPT workspace can read this repo's committed files and answer its GPT
-  Pro jobs. Keep the plugin private to you.
+- The harness refuses files over 8 MiB and incoming MCP messages over 4 MiB. A submitted answer can contain up to 1,000,000 characters within that message limit.
+- Anyone with plugin access can read the files and waiting briefs it exposes. With write tools enabled, they can also submit replies. Keep the plugin private to you.

@@ -19,17 +19,15 @@
 
 I run a lot of agents: Codex in the cloud, Claude and Devin on my Mac, GPT Pro in the browser. Keeping track of who did what, and whether it actually worked, got messy fast. So I built this.
 
-You write a job, the harness sends it to an agent, and every job ends with one clear result and a receipt. If a job has an `accept` check, it counts as **done** only when that check passes on your own machine; a "PASS" from the agent doesn't count. The check is optional: a job without one is done when its command exits 0 or the cloud task reports done, and a GPT Pro job is done as soon as you save its reply.
+The harness records a receipt when a job ends. Local jobs need a successful command. Cloud jobs validate the collected diff and `RESULT.json`. On either route, an optional `accept` check must pass locally for the job to be done. Saving a GPT Pro reply marks its job done.
 
-It's plain Python, standard library only. There's a local web app and a CLI, and they share one SQLite file.
+The browser app and CLI use Python's standard library and share a SQLite database. Desktop packaging adds PyInstaller and pywebview.
 
 ## get it
 
-**Mac app:** grab the `.dmg` from [releases](https://github.com/anon5376/research-harness/releases/latest) and drag it to Applications.
+**Mac app:** check [releases](https://github.com/anon5376/research-harness/releases/latest) for a `.dmg`. If available, mount it and copy the app to Applications.
 
-> It's ad-hoc signed, not notarized. Expect macOS to block it the first time; **System Settings → Privacy & Security → Open Anyway** should let it run. That path hasn't been tested on an installed copy.
-
-CI checks only that the app starts its local server and answers a token request (`--smoke`); it does not open the window.
+See the [desktop build checks and limits](docs/releases/v1.0.0.md#desktop-packages) for signing, smoke coverage and bundled files.
 
 **From source** (any OS, Python 3.11+):
 
@@ -43,49 +41,52 @@ On Windows, run `python -I bin/rh serve` (and `python -I bin/rh ...` for every c
 
 ## what it does
 
-- **coding jobs on your Mac.** Pick Codex, Claude or Devin and describe what you want. The agent works on a throwaway clone of your repo, so your actual repo is never touched. You get its answer and a `changes.patch` to read before you keep anything.
-- **`/swarm`.** Type `/swarm` before a brief and the same job runs on several models at once. A judge model then reads every run and keeps the best one. By default it uses Devin's SWE-2 models, which are free.
-- **cloud jobs.** Send a job to Codex cloud. Its patch comes back, the acceptance check runs locally, and `rh land` commits it to a local branch `cloud/<job>`.
+- **local coding jobs.** Pick Codex, Claude or Devin. The harness runs it in a temporary clone and saves its answer and any `changes.patch` it produces.
+- **`/swarm`.** Type `/swarm` before a brief to queue runs for several models. The judge reviews finished work and can pick or combine changes. The default models are Devin SWE-2 Max and Flash High.
+- **cloud jobs.** Collect the patch through the Codex CLI or hand it in with `rh cloud harvest`. `rh land` can commit a done job's collected changes to a local `cloud/<job>` branch.
 - **GPT Pro chats.** For questions that need GPT Pro on the web. No API: copy the prompt, ask ChatGPT, paste the reply back. Or let GPT Pro read the job and your committed code itself through OpenAI's MCP tunnel with `rh mcp --tunnel`; on the Pro plan you still paste its answer back ([setup](docs/gpt-pro-mcp.md)).
-- **one supervisor, one ledger.** One loop launches everything and owns stop and pause. Every job, event and receipt lands in one SQLite file, and `rh status` shows the whole picture.
-- **clear endings.** Every job ends as exactly one of `done`, `failed`, `blocked`, `capacity`, `truncated`, `aborted`, `no_result` or `cancelled`, with a receipt.
-- **an inbox for you.** Anything only a human should do goes to `rh inbox` with the exact step.
-- **it improves itself.** `rh improve` sends an agent to improve this repo, one change per round. A change is kept on a local branch `improve/<job>` only if the tests and the privacy scan pass. Each round is a paid agent run.
+- **one supervisor, one ledger.** The supervisor schedules jobs and applies stops and pauses. The ledger records jobs, events and receipts. `rh status` summarizes current and recent work.
+- **clear endings.** Finished jobs have a receipt and one of these states: `done`, `failed`, `blocked`, `capacity`, `truncated`, `aborted`, `no_result` or `cancelled`.
+- **an inbox for you.** `rh inbox` shows operator steps, refusals and decisions the harness recorded.
+- **it improves itself.** `rh improve` queues one agent job per round. A patch goes on a local `improve/<job>` branch after it passes the tests and privacy scan.
 
 <div align="center">
 <img src="docs/img/swarm.png" alt="A finished swarm: two runs, SWE-2 Max and SWE-2 Flash, with the judge's pick marked Kept and its reasoning below" width="860">
 <br><sub>a swarm after the judge picked its run</sub>
 </div>
 
-## what it never does
+## commands and costs
 
-The harness never pushes, publishes, deploys, signs in anywhere or spends money on its own. If a job's brief, command or check mentions one of those, preflight holds the job and puts the step in your inbox. It matches phrases, so treat it as a guard rail, not a guarantee. Two things run on your say-so without that guard: hooks in `$RH_HOME/hooks.toml` run their commands on your machine, and routes that call a model API (API models on the Chat page, `rh improve`'s Fusion model) can bill your account.
+Job preflight looks for operator-only actions such as pushing, publishing or purchasing in the brief, local command and acceptance check. It puts matches in the inbox. The matcher checks text, so commands and agents still run with the permissions available to them.
 
-Heads up: cloud jobs send their brief and your repo's content to Codex cloud and use that account's capacity.
+Hooks in `$RH_HOME/hooks.toml` run configured commands on your machine. API models on the Chat page and the default Fusion model for `rh improve` can incur charges. Codex cloud jobs send the brief and use the configured repository and cloud account capacity.
 
 ## cli cheat sheet
 
 ```bash
-bin/rh serve                     # the app in your browser; it runs the supervisor while open
+bin/rh serve                     # open the dashboard and start its supervisor loop
 bin/rh job add jobs/probe.toml   # add a job (a TOML contract); preflight checks it on the next tick
-bin/rh status                    # live and waiting jobs, the last ten finished, stops, inbox
+bin/rh job show <job>             # job, receipt and first 200 events
+bin/rh status                    # current and recent jobs, stops, unavailable routes and inbox
 bin/rh inbox                     # stuff only you can do
-bin/rh job cancel <job> --reason TEXT   # records the cancel; does not stop a running process
-bin/rh job kill <job> --reason TEXT     # signals a local job's process group; cannot always confirm it exited
+bin/rh job cancel <job> --reason TEXT   # record cancellation for an unstarted or stalled job
+bin/rh job kill <job> --reason TEXT     # request local termination and record cancellation
 bin/rh supervise                 # the check loop on its own, one per $RH_HOME
 bin/rh land <job>                # commit a done cloud job's diff on branch cloud/<job> (never pushes)
 bin/rh chat reply <job> <file>   # paste ChatGPT's reply into a GPT Pro job
 bin/rh mcp --tunnel              # let GPT Pro in ChatGPT read jobs and committed files (docs/gpt-pro-mcp.md)
 bin/rh improve                   # let an agent improve this repo, kept on local branches
 bin/rh lease run --what build -- make   # heavy local steps take turns
-bin/rh doctor                    # health report; exit 0 does not mean setup is complete
+bin/rh doctor                    # report health, even when some setup is missing
 ```
 
-A job looks like this:
+End a still-running task separately after `job cancel`. A `job kill` receipt records the attempt. Check the process separately if you need to confirm it exited.
+
+A cloud job with an acceptance check looks like this:
 
 ```toml
 id = "lit-scan-01"
-kind = "codex-cloud"            # or local-shell (needs command = [...]), or gpt-chat
+kind = "codex-cloud"
 brief = """Collect the five most cited reviews on the topic into runs/lit-scan-01/reviews.md."""
 needs = ["net"]                 # checked against caps.toml before launch
 accept = "test -s runs/lit-scan-01/reviews.md"   # runs on your machine
@@ -101,11 +102,11 @@ speed = "standard"
 
 - **Supervisor.** One check loop per `$RH_HOME`: either `rh supervise` or the app's own loop while `rh serve` runs, whichever holds `supervisor.lock`. If the app holds it, `rh supervise` exits with an error. If `rh supervise` holds it, the app says so and takes over within 5 s of it stopping. A stop belongs to whoever set it, and only that owner lifts it.
 - **Cloud pacing.** The supervisor's own cloud launches stay at least 60 s apart and at most 20 an hour (`min_gap_s` and `max_per_hour` under `[cloud]`). Tasks attached with `rh cloud attach` count toward both. A manual `rh cloud handoff` skips them, and so does launching from the web composer.
-- **Waking up.** Under `rh supervise`, a ledger write from another process (`rh job add`, `rh stop`, `rh cloud attach`) or `touch $RH_HOME/wake` ends the wait early. In the app, the delay between checks is 1.5 s for 20 s after you do something, 3 s while a local job starts or runs (15 s if a cloud job runs too), and the supervisor interval otherwise.
-- **Timeouts.** A job that runs past its timeout is marked `stalled`, without a receipt, until it's harvested or cancelled.
+- **Waking up.** Under `rh supervise`, a ledger write from another process or `touch "$RH_HOME/wake"` ends the wait early. In the app, the loop checks faster after dashboard actions or while local work is active.
+- **Timeouts.** A polled job still running past its timeout can become `stalled` without a receipt. The supervisor keeps polling it. Paused jobs skip the stall check.
 - **Goals.** `rh goal add` expands a goal into role-based jobs. The goal's acceptance card goes on the last job.
 - **Codex cloud.** Cloud jobs launch with `codex cloud exec`, which only works with an environment the codex CLI lists. Until it lists `cloud.env_id`, cloud jobs wait and the inbox says so. By hand: `rh cloud handoff <job>`, `rh cloud prompt <job>`, then `rh cloud attach` and `rh cloud harvest`.
-- **Devin API.** `rh/adapters/devin.py` speaks the Devin API v3. The key comes only from `DEVIN_API_KEY` and is scrubbed from every error. `rh doctor` checks it once `devin.org_id` is set. No job kind launches Devin cloud sessions yet; Devin on your Mac runs through the local coding agent.
+- **Devin API.** With `devin.org_id` and `DEVIN_API_KEY` set, `rh doctor` probes the Devin v3 API. Devin coding jobs use the local coding agent.
 - **Windows.** The lock is a file handle that blocks write and delete sharing. Load and memory pressure are approximated, so the lease's numbers are close to the POSIX ones but not identical.
 
 </details>
@@ -122,8 +123,7 @@ speed = "standard"
 
 ## where it's at
 
-- **v0.20.1.** The 557 tests pass on a Mac with Python 3.11. CI runs them on macOS, Linux and Windows. macOS and Linux are green. Windows currently fails 7 tests: 5 launch shell-script fakes Windows can't run, 1 reads `node` output without UTF-8, and 1 trips over a locked temp file. That's next on the fix list.
-- The macOS build is ad-hoc signed and the Windows build is unsigned.
-- v1.0.0 is the first "stable, designed, everything checked" release, and it isn't here yet. The plan is in [briefs/M7-desktop-plan.md](briefs/M7-desktop-plan.md).
+- Run `python -I tests/run.py` to check your source checkout. [CI](.github/workflows/ci.yml) runs the suite on macOS, Linux and Windows.
+- Read the [v1.0.0 release draft](docs/releases/v1.0.0.md) and [desktop plan](briefs/M7-desktop-plan.md).
 - No licence file yet.
 - Want the why and the architecture? [DESIGN.md](DESIGN.md).

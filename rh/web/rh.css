@@ -9,7 +9,7 @@
   --active: #242428;
   --border: rgb(255 255 255 / .06);
   --rule: rgb(255 255 255 / .06);
-  --control: #39393e;
+  --control: #78787e;
   /* ink: two greys that read apart, both over 4.5:1 on every surface */
   --text: #f4f4f5;
   --muted: #c1c1c6;
@@ -56,7 +56,7 @@
     --active: #dbe7f7;
     --border: rgb(0 0 0 / .11);
     --rule: rgb(0 0 0 / .07);
-    --control: #9eafc8;
+    --control: #697990;
     --text: #14213a;
     --muted: #3d506e;
     --faint: #4e617b;
@@ -638,8 +638,7 @@ dialog::backdrop { background: var(--backdrop); }
 @keyframes pal { from { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(.985); } }
 .p-in { display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 16px 0 20px; border-bottom: 1px solid var(--pal-rule); }
 .p-in > .ic { width: 18px; height: 18px; color: var(--faint); }
-.p-in .p-q { flex: 1; margin: 0; padding: 0; border: 0; background: none; font: 20px/28px var(--serif); color: var(--text);
-  outline: none; }
+.p-in .p-q { flex: 1; margin: 0; padding: 0; border: 0; background: none; font: 20px/28px var(--serif); color: var(--text); }
 .p-list { padding: 6px 8px 8px; max-height: min(460px, calc(100vh - 260px)); overflow: auto; }
 .p-sec { font-size: 13px; color: var(--faint); padding: 10px 12px 4px; }
 .p-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) 240px 48px auto; align-items: center; column-gap: 12px;
@@ -1117,11 +1116,13 @@ html[data-live-app] .sea-page::before { background: radial-gradient(ellipse at c
 .file-none { padding: 14px 10px; font-size: 13px; color: rgb(255 255 255 / .45); }
 .file-row > .ic { flex: none; color: rgb(255 255 255 / .5); }
 
-/* The brief is part of the glass, not a box inside it: no ring or frame on focus. */
+/* Keyboard focus rings the whole composer. */
 :is(.dock, .session-dock, .jd-dock) .composer textarea.c-text,
 :is(.dock, .session-dock, .jd-dock) .composer textarea.c-text:focus,
 :is(.dock, .session-dock, .jd-dock) .composer textarea.c-text:focus-visible { outline: none; border: 0; box-shadow: none; background: transparent; }
 :is(.dock, .session-dock, .jd-dock) .composer:focus-within { border-color: rgb(255 255 255 / .16); }
+:is(.dock, .session-dock, .jd-dock) .composer:has(textarea.c-text:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+:is(.file-search, .mp-q):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
 /* Menus in the harness's own glass, not the system's blue list (where the browser can style a select). */
 @supports (appearance: base-select) {
@@ -2488,13 +2489,13 @@ dialog.team > header form { margin-left: auto; }
 .tm-seg { display: inline-flex; padding: 2px; border-radius: 9px; background: var(--raised); }
 .tm-seg button { padding: 4px 11px; border-radius: 7px; color: var(--faint); font-size: 12px;
   transition: background .18s var(--ease), color .18s var(--ease); }
-.tm-seg button[aria-checked="true"] { background: var(--control); color: var(--text); }
+.tm-seg button[aria-checked="true"] { background: var(--active); color: var(--text); box-shadow: inset 0 0 0 1px var(--control); }
 .tm-tog { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); cursor: pointer; font-size: 12px; }
 .tm-tog input { position: absolute; opacity: 0; pointer-events: none; }
 .tm-sw { width: 28px; height: 16px; border-radius: 999px; background: var(--control); position: relative;
   transition: background .2s var(--ease); }
 .tm-sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
-  background: var(--muted); transition: transform .2s var(--ease), background .2s var(--ease); }
+  background: var(--text); transition: transform .2s var(--ease), background .2s var(--ease); }
 .tm-tog input:checked + .tm-sw { background: var(--accent); }
 .tm-tog input:checked + .tm-sw::after { transform: translateX(12px); background: var(--surface); }
 .tm-tog input:focus-visible + .tm-sw { outline: 2px solid var(--focus-ring); outline-offset: 2px; }

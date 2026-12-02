@@ -17,14 +17,21 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
+from rh import format as fmt, hierarchy
+
 # The look and the client ship beside this module; rh serve sends the fonts from rh/web/fonts (see FONTS).
 _WEB = Path(__file__).with_name("web")
 STYLE = (_WEB / "rh.css").read_text(encoding="utf-8")
-# bg.js draws the halftone field; it rides in front of app.js so /app.js stays the one script.
-SCRIPT = (_WEB / "bg.js").read_text(encoding="utf-8") + "\n" + (_WEB / "app.js").read_text(encoding="utf-8")
+# The default theme: system fonts, native controls and no field. "styled" (Settings) brings back rh.css and bg.js.
+PLAIN = (_WEB / "plain.css").read_text(encoding="utf-8")
+THEMES = ("plain", "styled")
+# talk.js runs the Chat page and does nothing on any other.
+SCRIPT = "\n".join((_WEB / name).read_text(encoding="utf-8") for name in ("app.js", "team.js", "live.js", "talk.js"))
+# bg.js draws the halftone field; only the styled theme loads it, at /bg.js, ahead of /app.js.
+BG_SCRIPT = (_WEB / "bg.js").read_text(encoding="utf-8")
 # A live page compares this with each page it fetches and reloads when they differ, so a restarted server never
 # pours new markup into a page still wearing the old stylesheet and script.
-BUILD = format(zlib.crc32((STYLE + SCRIPT).encode("utf-8")), "08x")
+BUILD = format(zlib.crc32((STYLE + PLAIN + BG_SCRIPT + SCRIPT).encode("utf-8")), "08x")
 FONTS = ("GeistSerif-Square.woff2", "GeistMono-VF.woff2")  # the only files GET /fonts/<name> serves
 BACKGROUNDS = ("halftone.webp", "clouds.webp")
 PRESETS = ("beam", "arc", "clouds", "aurora", "dunes", "orbit", "quiet", "off")
@@ -72,8 +79,7 @@ HERE = {"darwin": "This Mac", "win32": "This PC"}.get(sys.platform, "This comput
 _PLATFORMS = {"gpt-chat": "GPT Pro", "codex-cloud": "Codex cloud", "codex-cloud-cli": "Codex cloud", "codex-cloud-web": "Codex cloud",
               "local-shell": HERE}
 _PLACES = {"gpt-chat": "with GPT Pro", "codex-cloud": "in Codex cloud", "local-shell": f"on {HERE}"}
-_WHERE = {"local-shell": "mac", "codex-cloud": "cloud", "gpt-chat": "chat"}  # what the list's tabs filter on
-_WORKERS = (("chat", "GPT Pro"), ("cloud", "Codex cloud"), ("mac", HERE))
+_WHERE = {"local-shell": "mac", "codex-cloud": "cloud", "gpt-chat": "chat"}  # what the Coding / Research tabs filter on
 _NEEDS = ("net", "python", "git", "loopback", "browser", "gpu")  # capabilities the composer offers
 # Reasoning effort levels, lowest first, named as Codex names them; the policy and the contract use the keys
 _ANSWER_WORDS = (("chat", "In the chat"), ("file", "As answer.md"))
@@ -104,14 +110,17 @@ _WHY = ((r"web route", "Cloud jobs here are set to start by hand (cloud.route is
         (r"(launch outcome unknown|supervisor restarted mid-launch).*",
          "Starting it from here gave no clear answer, so a task may already exist. Look in Codex before starting "
          "another."))
-_KEYS = (("⌘K / Ctrl K", "Jump to a job, a page or an action"), ("j / ↓", "Next row"), ("k / ↑", "Previous row"),
+_KEYS = (("⌘K / Ctrl K", "Jump to a job, a page or an action"), ("/", "Filter jobs or inbox"),
+         ("j / ↓", "Next row"), ("k / ↑", "Previous row"), ("[ / ]", "Jump between diff files and sections"),
          ("Enter", "Open it"), ("n", "New job"), ("i", "Open the Inbox"), ("r", "Answer or mark done"),
          ("a", "Link a Codex task"), ("h", "Paste a patch"), ("u", "Resume"), ("s", "Pause"),
-         ("c", "Cancel a job that has not started"), ("l", "Save a result to a branch"), ("y", "Copy the answer"),
+         ("c", "Cancel a job that has not started"), ("x", "Kill a running local job"),
+         ("l", "Save a result to a branch"), ("y", "Copy the answer"),
          ("w", "Swarm again"), ("t", "Check now"), ("⌘ / Ctrl Enter", "Send the form you are typing in"),
          ("Esc", "Close or leave a field"), ("?", "This sheet"))
 # What the palette can press on a page, by the key that already does it there.
 _PRESS = (("t", "Check now", "the harness, once"), ("u", "Resume", "lift the app's pause"),
+          ("x", "Kill job", "terminate a running local process"),
           ("s", "Pause this job", "nothing new starts for it"), ("c", "Cancel this job", "before it starts"),
           ("a", "Link the Codex task", "paste the task link"), ("h", "Paste the patch", "from the Codex web view"),
           ("r", "Answer or mark done", "what this page asks"), ("l", "Save to a branch", "the finished result"),
@@ -230,6 +239,21 @@ def _ln(line):
     or error stands out and routine INFO lines step back, so the cause is found without reading the trace."""
     tone = " loud" if _LOUD.search(line) else " quiet" if _QUIET.search(line) else ""
     return f'<span class="ln{tone}">{_text(line)}</span>'
+
+
+_BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")  # Markdown bold: no space just inside the markers
+
+
+def _tail_lines(tail):
+    """A kept tail as the lines the Inbox's stop card shows: blank lines at its ends dropped, so its first line
+    sits where the same card on a job's page puts it, and each line's paired ** markers off, so an agent's
+    markdown reads as words; a ** with no partner, or spaced as an operator (a ** b ** c), stays: logs hold code."""
+    lines = str(tail or "").splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return [_BOLD.sub(r"\1", line) for line in lines]
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
@@ -696,20 +720,39 @@ _SELF_REMARK = re.compile(r"(I|We)\s+(chose|kept|picked|took|went with|combined)
                           r"|(Everything|All( (checks|tests))?) (verifies|verified|checks out|pass|passes|passed)\b")
 
 
+# An agent's preamble about how it read the code, or a bare acknowledgement, before it says what it found or did.
+# "Read X as bytes so …" is a change and still names the run; only a Read line that reports reading ("fully", "plus") is
+# preamble.
+_PREAMBLE = re.compile(r"(?:I(?:['’]ve| have)?\s+(?:read|reviewed|looked|went|traced|checked|inspected)\b"
+                       r"|Read\b.*\b(?:fully|in full|plus)\b"
+                       r"|(?:Fair enough|Sure|Got it|Understood|Alright|Right)(?:[.,!:;]|\s+[—–-]))", re.I)
+_FINDING = ("bug", "issue", "problem", "finding", "cause", "root cause")  # a heading label for what a run found
+_PATH_LEAD = re.compile(r"[\w.-]*/[\w./-]+|[\w-]+\.(?:py|js|ts|css|html|md|toml|json|sh|txt|ya?ml)\b")
+_CODE = re.compile(r"[\w.\[\]]+\s*=[^=]|\w+\(")  # an assignment or a call: a line of code, not words
 _NO_FINAL = "Devin ended its turn without a final message"  # rh/agent.py writes it, in italics, as the answer
 
 
 def answer_head(text):
     """An agent's answer as a list label: its first line without Markdown marks, up to a dash or colon that starts an
     aside ("Fixed X — untested: …" names the run as "Fixed X"), at most 100 characters; "" when it has no words."""
-    line = ""
+    line, fenced = "", False
     for raw in str(text or "").splitlines():
+        if raw.strip().startswith("```"):  # code never names a run, nor does anything inside a fence
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        heading = re.fullmatch(r"\*\*.+\*\*", raw.strip()) is not None
         # boilerplate never names a run: a status word alone ("Done."), a leading one ("Done. Rounded the ETA"), or a
         # lead-in that ends in a colon ("Summary of the diff:") gives way to the next line
         x = re.sub(r"^#+\s*|^[-*]\s+", "", raw.strip()).replace("**", "").replace("`", "").replace("__", "")
         x = re.sub(r"^([_*])(?=\S)(.*\S)\1$", r"\2", x)  # a line in _italics_ or *italics* names a run without its marks
         if x.startswith(_NO_FINAL):  # the harness's notice that the agent said nothing is no answer to name it by
             return ""
+        if _PREAMBLE.match(x):
+            continue
+        if heading and x.endswith(":") and re.search(r"\s[—–]\s|:\s", x):  # "**Bug — x.py:59, in f:**" is a heading
+            x = x[:-1].rstrip()
         bare = _STATUS_LEAD.sub("", x).strip()
         if bare != x:  # what a status word leaves starts as a sentence: no stray mark, a capital
             bare = bare.lstrip("—–-:·•, ")
@@ -719,10 +762,26 @@ def answer_head(text):
             line = x
             break
     head, *rest = re.split(r"\s+[—–]\s+|:\s", line, maxsplit=1)
-    if rest and not re.search(r"\s", head.strip()):  # "rh/dashboard.py — X did Y": a lone label; the words name it
-        head = re.split(r"(?<=[.!?])\s|\s+[—–]\s+|:\s", rest[0].strip(), maxsplit=1)[0]
+    # "rh/dashboard.py — X did Y": a lone label; the words name it. "Bug: x.py:82 — the \\b in X": two labels in a row
+    if rest and head.strip().lower() in _FINDING and _PATH_LEAD.match(rest[0].strip()):
+        # "Bug: x.py:82 — what" names the run "Bug in x.py: what", so no name starts with a path (critic r26 F1)
+        where, *what = re.split(r"\s+[—–]\s+|:\s", rest[0].strip(), maxsplit=1)
+        where = re.sub(r",\s+in\s+", " in ", _LINE_NO.sub(r"\1", where).strip())
+        head = f"{head.strip().capitalize()} in {where}"
+        said = re.split(r"(?<=[.!?])\s", what[0].strip(), maxsplit=1)[0] if what else ""
+        if said and not _CODE.match(said):  # a line of code after the path is no name
+            head += ": " + said
+        rest = []
+    # A line of code after the label ("rh/oslock.py:20 — fd = os.open(…)") is no name: the label stays.
+    while rest and not re.search(r"\s", head.strip()):
+        nxt, *after = re.split(r"(?<=[.!?])\s|\s+[—–]\s+|:\s", rest[0].strip(), maxsplit=1)
+        if _CODE.match(nxt.strip()):
+            break
+        head, rest = nxt, after
     # a label gets cut by the list's ellipsis, which would leave a false ':1…' of a line number: the number goes whole
     line = _LINE_NO.sub(r"\1", head).strip().rstrip(".")
+    if re.match(r"[a-z]+(?:\s|$)", line):  # a plain lowercase word starts a sentence; a code name keeps its case
+        line = line[0].upper() + line[1:]
     if len(line) > 100:
         line = line[:98].rsplit(" ", 1)[0].rstrip(",;:.") + "…"
     return line
@@ -1065,7 +1124,9 @@ class _Job:
         link = (f'<a class="item" href="{_url(ctx, "/job/" + self.id)}" data-nav>{cells}</a>' if ctx["live"]
                 else f'<div class="item">{cells}</div>')
         do = f'<span class="do">{act}</span>' if act else ""
-        return _row(f"job:{self.id}", link + do, attrs=f' data-where="{_text(self.place)}" data-tone="{self.tone}"')
+        pill = fmt.status_pill("env" if self.native else self.state)
+        return _row(f"job:{self.id}", link + do,
+                    attrs=f' data-where="{_text(self.place)}" data-tone="{self.tone}" data-pill="{pill}"')
 
 
 def _need_row(ctx, key, ask, detail, when, cli, job=None, title=None, status=""):
@@ -1178,14 +1239,14 @@ def _chat_reply_form(ctx, jid, lead):
                           variant="reply-box", primary=lead)
 
 
-def _chat_card(ctx, jid, spec, item, lead, include_reply=True):
+def _chat_card(ctx, jid, spec, item, lead, include_reply=True, titled=True):
     """A GPT Pro chat waiting on you: the prompt to copy, the way to ChatGPT, and the box its reply goes in."""
     model = (spec.get("model") or {}).get("requested") if isinstance(spec.get("model"), dict) else None
     when = (_when(item["created"], ctx["now"], f"inbox:{item['id']}", "asked ")
             if item and _number(item.get("created")) else "")
     when_html = f'{_SEP_HTML}{when}' if when else ""
     out = [f'<p class="label">{_dot("warn")}Needs you{when_html}</p>'
-           '<h3>Ask GPT Pro, then paste its reply</h3>'
+           + ('<h3>Ask GPT Pro, then paste its reply</h3>' if titled else '') +
            f'<p class="detail">Start a new chat with {_text(model or "GPT Pro")} in ChatGPT and paste this prompt. When '
            'it has answered, paste the whole reply below; the reply is the job\'s result.</p>'
            f'<pre class="prompt" id="prompt-{_text(jid)}" tabindex="0">{_text(spec.get("brief", ""))}</pre>']
@@ -1261,6 +1322,26 @@ def _cancel(ctx, jid, stalled=False):
             "It will not start. You can run it again later.")
     return _popover(ctx, "/job/cancel", [("job", jid)], "Cancel job", "c", _field("Why?", "reason", required=True),
                     "Cancel job", "quiet danger", note)
+
+
+def _kill(ctx, jid, pid=None):
+    who = f"process group pid {pid}" if pid else "the running local process"
+    note = f"Sends SIGTERM (then SIGKILL) to {who} and records a cancelled receipt. In-flight edits cannot be undone."
+    return _popover(ctx, "/job/kill", [("job", jid)], "Kill job", "x",
+                    _field("Reason (optional)", "reason", placeholder="Stopped from the app"),
+                    "Confirm kill", "quiet danger", note)
+
+
+def _fork(ctx, jid):
+    note = "Creates an independent linked run branched from this job, carrying its prior context."
+    return _popover(ctx, "/job/fork", [("job", jid)], "Fork", "",
+                    _field("What should change? (optional)", "changed", placeholder="Try another approach"),
+                    "Create fork", "quiet", note)
+
+
+def _pill(state):
+    p = fmt.status_pill(state)
+    return f'<span class="pill pill-{p}">{p}</span>'
 
 
 def _resume(ctx, stop, lead, what, fields):
@@ -1528,15 +1609,18 @@ def _job_list(jobs, stop_rows, ctx):
 
 
 def _lane(jobs, stop_rows, ctx, here=None):
-    """The sidebar queue, grouped by next action and filterable by worker."""
-    workers = "".join(f'<option value="{key}">{_text(name)}</option>' for key, name in _WORKERS)
-    head = ('<div class="lane-head"><h2>Jobs</h2><select data-job-filter aria-label="Filter jobs by worker">'
-            f'<option value="">All workers</option>{workers}</select></div>')
+    """The sidebar queue, grouped by next action."""
     listed = _job_list(jobs, stop_rows, ctx)
     if here:
         mark = f'data-key="job:{_text(here)}"'
         listed = listed.replace(mark, mark + ' aria-current="page"', 1)
-    return f'<section class="jobs lane" aria-label="Jobs">{head}<div class="list">{listed}</div></section>'
+    filt = ('<div class="lane-filter"><input type="search" class="lane-q" data-lane-filter '
+            'placeholder="Filter (/)" aria-label="Filter jobs" autocomplete="off" spellcheck="false">'
+            '<span class="lane-match mono" data-lane-count hidden></span>'
+            '<button type="button" class="lane-clear" data-lane-clear hidden>Clear</button></div>'
+            '<p class="empty lane-empty" data-lane-empty hidden>No matching jobs.</p>'
+            if ctx["live"] else "")
+    return f'<section class="jobs lane" aria-label="Jobs">{filt}<div class="list">{listed}</div></section>'
 
 
 def _coord(view, ctx, jobs):
@@ -1656,20 +1740,21 @@ def _devin_tags(key):
     return ' data-group="SWE-2 · Free" data-group-tip="SWE-2 models use no quota"'
 
 
-def _model_picker(policy, kind, draft, only=False):
-    """The model and effort pickers for a route: every route's, with all but `kind` hidden (the New job composer), or
-    only `kind`'s (`only`, the reply box under a job)."""
-    draft = draft if isinstance(draft, dict) else {}
-    # Codex on this Mac follows the same dated policy as Codex cloud: its models, at standard speed.
-    # This Mac runs any provider's agent; each group is a provider, each model carries its mark.
+def _model_routes(policy):
     codex_models = list(policy.get("codex-cloud", {}).get("models", ()))
     providers = (("openai", "OpenAI", codex_models),
                  ("claude", "Anthropic", list(policy.get("claude-local", {}).get("models", ()))),
                  ("devin", "Cognition", sorted(policy.get("devin-local", {}).get("models", ()),
                                                key=lambda key: not key.startswith("fusion-"))))  # Fusion first, as Devin
-    routes = {"gpt-chat": [("openai", "", list(policy.get("gpt-chat", {}).get("models", ())))],
-              "codex-cloud": [("openai", "", codex_models)],
-              "local-agent": [p for p in providers if p[2]]}
+    return {"gpt-chat": [("openai", "", list(policy.get("gpt-chat", {}).get("models", ())))],
+            "codex-cloud": [("openai", "", codex_models)], "local-agent": [p for p in providers if p[2]]}
+
+
+def _model_picker(policy, kind, draft, only=False):
+    """The model and effort pickers for a route: every route's, with all but `kind` hidden (the New job composer), or
+    only `kind`'s (`only`, the reply box under a job)."""
+    draft = draft if isinstance(draft, dict) else {}
+    routes = _model_routes(policy)
     if only:  # the reply box under a job: only the route the job runs on
         routes = {kind: routes.get(kind, [])}
     # Reasoning effort, like Codex's: the levels a provider's CLI knows, of which the dated policy allows some.
@@ -1701,8 +1786,8 @@ def _model_picker(policy, kind, draft, only=False):
             # the effort that goes with the chosen model: the draft's if its provider allows it, else the highest
             pick_prov = next(prov for prov, _, keys in groups if pick in keys)
             allowed = effort_levels(route, pick_prov)[1]
-            if allowed:
-                effort = draft.get("effort") if draft.get("effort") in allowed else allowed[-1]
+            if any(effort_levels(route, prov)[1] for prov, _, _ in groups):
+                effort = draft.get("effort") if draft.get("effort") in allowed else allowed[-1] if allowed else ""
                 levels = "".join(f'<option value="{key}"{" selected" if effort == key else ""}>{word}</option>'
                                  for key, word in _EFFORTS)
                 effort_selects.append(f'<select class="effort-pick" name="effort" data-route="{route}" '
@@ -1729,12 +1814,18 @@ def _model_picker(policy, kind, draft, only=False):
     return worker_picker
 
 
+def _gpt_name(m):
+    """A GPT model the table does not know yet, in the table's words: gpt-6.2-astra is GPT-6.2 Astra."""
+    found = re.fullmatch(r"gpt-(\d+(?:\.\d+)?)-([a-z]+(?:-[a-z]+)*)", m)
+    return f"GPT-{found.group(1)} {found.group(2).replace('-', ' ').title()}" if found else m
+
+
 def _names(models):
     """Model names in words: "SWE-2 Max", "SWE-2 Max and SWE-2 Flash", "A, B and C"."""
     # a Fusion model is named by its pair, as the picker names it: which lead and which sidekick run
     names = [" + ".join(_MODEL_NAMES.get(part.removeprefix("claude-"), part)
                         for part in m.removeprefix("fusion-").split("-sidekick-")) if m.startswith("fusion-")
-             else _MODEL_NAMES.get(m.removeprefix("claude-"), _MODEL_NAMES.get(m, m)) for m in models]
+             else _MODEL_NAMES.get(m.removeprefix("claude-"), _MODEL_NAMES.get(m, _gpt_name(m))) for m in models]
     return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
@@ -1762,10 +1853,11 @@ def _swarm_rows(swarm, form=""):
     for m in choices:
         groups.setdefault("claude" if m.startswith("claude-") else "devin", []).append(m)
     def row(prov, m):
-        return (f'<label class="swarm-m">{_ic(prov, True)}<span class="swarm-n">{_text(_names([m]).removeprefix("Claude "))}</span>'
-                +
-                f'<input type="checkbox" name="models" value="{_text(m)}"{" checked" if m in ticked else ""}{owner} '
-                f'data-name="{_text(_names([m]))}"><span class="swarm-x" aria-hidden="true"></span></label>')
+        # box, glyph, name in every list that draws these rows: Settings and the composer's popover alike (r27 F12)
+        return (f'<label class="swarm-m"><input type="checkbox" name="models" value="{_text(m)}"'
+                f'{" checked" if m in ticked else ""}{owner} data-name="{_text(_names([m]))}">'
+                f'<span class="swarm-x" aria-hidden="true"></span>{_ic(prov, True)}'
+                f'<span class="swarm-n">{_text(_names([m]).removeprefix("Claude "))}</span></label>')
     parts = []
     for prov, models in groups.items():
         if prov != "devin":
@@ -1789,6 +1881,7 @@ def _swarm_rows(swarm, form=""):
 
 
 _SWARM_PICK = "swarm-pick-f"
+_TEAM_PICK = "team-pick-f"
 
 
 def _swarm_note(ctx):
@@ -1803,14 +1896,33 @@ def _swarm_note(ctx):
             '<button type="button" class="swarm-off" data-swarm-off aria-label="Turn swarm off" title="Turn swarm off">'
             '×</button></span>')
     ran, judged = _swarm_line([_names([m]) for m in models], _names([judge])).rsplit(" · ", 1)
-    says = f'{_text(ran)}{_SEP_HTML}{_text(judged)}'
+    quick_says = f'{_text(ran)}{_SEP_HTML}{_text(judged)}'
+    team = _active_team(swarm)
+    says = (f'{_text(team["name"])}{_SEP_HTML}{_team_size(team)} agents' if team else quick_says)
     if ctx["live"] and swarm.get("choices"):
         boxes, judge_row = _swarm_rows(swarm, _SWARM_PICK)
+        teams = ""
+        if swarm.get("team_models"):  # the teams Settings keeps, picked here; Quick swarm is the ticks below
+            data = _team_presets(swarm)
+            # each radio carries its line as plain text, 'A · B'; team.js puts the dot back as the page draws it
+            rows = [("quick", "Quick swarm", "the models ticked below", f"{ran} · {judged}")] + [
+                (p["id"], p["name"], _team_sub(p),
+                 f'{p["name"]} · {_team_size(p)} agents')
+                for p in data["presets"] if isinstance(p, dict) and p.get("id")]
+            teams = ('<div class="swarm-teams" role="radiogroup" aria-label="Team" data-team-pick>'
+                     + "".join(f'<label class="swarm-team"><input type="radio" name="active" value="{_text(pid)}" '
+                               f'form="{_TEAM_PICK}"{" checked" if pid == (team["id"] if team else "quick") else ""} '
+                               f'data-says="{_text(said)}"><span class="swarm-team-n">{_text(name)}</span>'
+                               f'<span class="swarm-team-d">{_text(sub)}</span></label>'
+                               for pid, name, sub, said in rows)
+                     + f'<button type="button" class="swarm-team-edit" data-team-open>{_ic("swarm", True)}'
+                     'Edit teams</button></div>')
         return (f'<div class="swarm-note" data-swarm-note hidden>{chip}<details class="swarm-pick">'
-                f'<summary aria-label="Swarm models" title="Swarm models"><span class="swarm-says" '
+                f'<summary aria-label="Swarm models" title="Swarm team and models"><span class="swarm-says" '
                 f'data-swarm-says="{_SWARM_PICK}">{says}</span>{_ic("chev", True)}</summary>'
-                f'<div class="swarm-pop"><div class="swarm-models">{boxes}</div>'
-                f'<div class="swarm-opts in-pop">{judge_row}</div></div></details></div>')
+                f'<div class="swarm-pop" data-team="{"quick" if not team else "preset"}">{teams}'
+                f'<div class="swarm-quick"><div class="swarm-models">{boxes}</div>'
+                f'<div class="swarm-opts in-pop">{judge_row}</div></div></div></details></div>')
     return f'<p class="swarm-note" data-swarm-note hidden>{chip}<span class="swarm-says">{says}</span></p>'
 
 
@@ -1821,7 +1933,9 @@ def _swarm_pick_form(ctx):
     if not (ctx["live"] and swarm.get("choices") and swarm.get("models")):
         return ""
     return (f'<form id="{_SWARM_PICK}" action="/settings/swarm" method="post" data-swarm-form hidden>'
-            f'{_hidden(ctx, [("check", swarm.get("check") or "")])}</form>')
+            f'{_hidden(ctx, [("check", swarm.get("check") or "")])}</form>'
+            + (f'<form id="{_TEAM_PICK}" action="/settings/swarm-active" method="post" data-team-pick-form hidden>'
+               f'{_hidden(ctx, [])}</form>' if swarm.get("team_models") else ""))
 
 
 def _composer(ctx, draft, ready, policy):
@@ -1997,7 +2111,7 @@ def _home(jobs, stop_rows, loose_cards, view, ctx, feedback, heading=""):
             f'<div class="dock">{strip}</div></div>')
 
 
-def _event(ev, now, kind):
+def _event(ev, now, kind, prev_ts=None):
     """One line of what happened to the job, in plain words, or None for a line that says nothing new."""
     what, data = str(ev.get("kind", "")), ev.get("data") if isinstance(ev.get("data"), dict) else {}
     tone = "neutral"
@@ -2023,6 +2137,13 @@ def _event(ev, now, kind):
         tone = "neutral" if tone == "live" and to != "running" else tone
     elif what == "job-added":
         text = f"Added to run {_PLACES.get(data.get('kind', ''), 'on ' + _platform(data.get('kind', '')))}"
+    elif what == "hook":
+        ev_name = data.get("event", "hook")
+        h_name = data.get("hook", "")
+        ok = data.get("ok", True)
+        note = data.get("reason") or data.get("note") or ("ok" if ok else f"exit {data.get('exit')}")
+        text = f"Hook {ev_name}" + (f" ({h_name})" if h_name else "") + f": {note}"
+        tone = "good" if ok else "warn"
     elif what == "inbox":
         text, tone = f"Asked you: {_sentence(_ask_line({**data, 'job': ev.get('job')})[0])}", "warn"
     elif what == "harvested":
@@ -2036,7 +2157,10 @@ def _event(ev, now, kind):
     else:
         extra = ", ".join(f"{k} {v}" for k, v in sorted(data.items()) if isinstance(v, (str, int, float)))[:200]
         text = _sentence(what.replace("-", " ")) + (f": {extra}" if extra else "")
-    when = f'<span class="when-c mono">{_clock(ev["ts"], now)}</span>' if _number(ev.get("ts")) else "<span></span>"
+    delta = ""
+    if _number(ev.get("ts")) and _number(prev_ts) and ev["ts"] - prev_ts >= 1:
+        delta = f' <span class="ev-delta mono">+{_text(fmt.format_duration(ev["ts"] - prev_ts))}</span>'
+    when = f'<span class="when-c mono">{_clock(ev["ts"], now)}{delta}</span>' if _number(ev.get("ts")) else "<span></span>"
     inner = f'{_dot(tone)}<p>{_text(text)}</p>{when}'
     return text, _row(f"ev:{ev.get('seq', '')}", inner, attrs=f' data-tone="{tone}"')
 
@@ -2101,18 +2225,22 @@ def _receipt(ctx, opened, job, spec, finished, lead):
             stamp.append(f"model {receipt['model_served']}")
         if receipt.get("diff_sha256"):
             stamp.append(f"diff {str(receipt['diff_sha256'])[:12]}")
+        usage = fmt.format_usage(receipt)
+        if usage:
+            stamp.append(usage)
         stamp.append(jid)
         parts.append(f'<p class="stamp mono">{_SEP_HTML.join(_text(s) for s in stamp)}</p>')
     if ctx["live"] and state == "done" and spec.get("kind") == "codex-cloud":
-        parts.append(_acts([_button(ctx, "/land", [("job", jid)], "Save to branch", "l", "primary" if lead else "",
-                                    "Save to branch")]))
+        note = f"Commits staged changes locally on branch cloud/{jid}. Never pushes."
+        parts.append(_acts([_popover(ctx, "/land", [("job", jid)], "Save to branch", "l", "",
+                                     "Confirm save to branch", "primary" if lead else "", note)]))
     if not parts:
         parts.append('<p class="soft">Its checks and the files it makes show here.</p>')
     body = f'<h2>{"Receipt" if finished else "Receipt, so far"}</h2>' + "".join(parts)
     return _region("j-receipt", body, "section")
 
 
-def _props(ctx, job, spec, entry, view):
+def _props(ctx, job, spec, entry, view, opened=None):
     """The right side's properties: what the job is, where and when it runs, and what it was asked to do."""
     now, kind = ctx["now"], job.get("kind") or spec.get("kind", "")
     shown = "env" if entry.native else job.get("state")
@@ -2121,6 +2249,8 @@ def _props(ctx, job, spec, entry, view):
             ("State", f'{_ring(shown, kind=kind)}<span>{_text(word)}</span>'),
             ("Runs on", f'{_ic({"local-shell": "mac", "gpt-chat": "chat"}.get(kind, "cloud"), True)}'
                         f'<span>{_text(_platform(kind))}</span>')]
+    if spec.get("permission_mode"):
+        rows.append(("Permission", f'<span class="mono">{_text(spec["permission_mode"])}</span>'))
     seat = str(spec.get("seat") or "")
     if seat:
         card = next((s for s in view.get("seats", []) if isinstance(s, dict) and s.get("name") == seat), {})
@@ -2130,10 +2260,26 @@ def _props(ctx, job, spec, entry, view):
         if _number(job.get(key)) and not (key == "updated" and entry.where != "recent"):
             rows.append(("Finished" if key == "updated" else label,
                          f'<span class="num">{_clock(job[key], now)}</span>', "prop-time"))
-    if spec.get("prior"):
+    parent_id = str(job.get("parent_id") or "")
+    if parent_id:
+        rel = "Forked from" if job.get("relation") == "fork" else "Resumed from" if job.get("relation") == "resume" else "Parent"
+        plink = (f'<a class="mono" href="{_url(ctx, "/job/" + parent_id)}" data-nav>{_text(parent_id)}</a>'
+                 if ctx["live"] else f'<span class="mono">{_text(parent_id)}</span>')
+        rows.append((rel, plink))
+    elif spec.get("prior"):
         prior = _text(spec["prior"])
         rows.append(("Runs again after", f'<a class="mono" href="{_url(ctx, "/job/" + str(spec["prior"]))}" data-nav>'
                                          f'{prior}</a>' if ctx["live"] else f'<span class="mono">{prior}</span>'))
+    kids = opened.get("children") if isinstance(opened, dict) and isinstance(opened.get("children"), list) else []
+    if kids:
+        klinks = ", ".join(
+            f'<a class="mono" href="{_url(ctx, "/job/" + str(k))}" data-nav>{_text(k)}</a>' if ctx["live"]
+            else f'<span class="mono">{_text(k)}</span>' for k in kids)
+        rows.append(("Derived runs", klinks))
+    rec = opened.get("receipt") if isinstance(opened, dict) and isinstance(opened.get("receipt"), dict) else {}
+    usage = fmt.format_usage(rec)
+    if usage:
+        rows.append(("Usage", f'<span class="mono">{_text(usage)}</span>'))
     if spec.get("changed") and spec.get("prior"):
         rows.append(("Changed", f"<span>{_text(spec['changed'])}</span>"))
     if spec.get("command"):
@@ -2172,13 +2318,14 @@ def _stops(ctx, entry):
     return _region("j-stops", '<h2>Pauses and stops</h2>' + "".join(parts), "section")
 
 
-def _job_head(title, kind, tip=""):
+def _job_head(title, kind, tip="", state=None):
     """A compact, persistent title, named as the sidebar names the job (its id when another listed job shares its
     name, with the name on hover), and its worker crumb."""
     tip = f' title="{_text(tip)}"' if tip else ""
+    pill = f' {_pill(state)}' if state else ""
     body = ('<div class="jd-head-in">'
             f'<h1 tabindex="-1" data-clear{tip}>{_text(title)}</h1>'
-            f'<p class="job-worker" data-clear>{_SEP_HTML}<span>{_text(_platform(kind))}</span></p></div>')
+            f'<p class="job-worker" data-clear>{_SEP_HTML}<span>{_text(_platform(kind))}</span>{pill}</p></div>')
     return _region("j-head", body, "section", "jd-head")
 
 
@@ -2267,12 +2414,13 @@ def _swarm_again(ctx, runs):
             '<span>Swarm again</span><kbd aria-hidden="true">W</kbd></button></form>')
 
 
-def _swarm_card(ctx, runs, checks=None, kept=None, stats=None):
+def _swarm_card(ctx, runs, checks=None, kept=None, stats=None, final=None):
     """A swarm's runs on its judge's page: each run's model, state, time, diff size, check verdict and first
-    answer line, linked to its page."""
+    answer line, linked to its page; a judge that combined them gets the kept work's check verdict in the head."""
     now, items = ctx["now"], []
     checks = checks if isinstance(checks, dict) else {}
     stats = stats if isinstance(stats, dict) else {}
+    final = final if isinstance(final, str) else ""
     for rid in runs:
         m = ctx["meta"].get(rid) if isinstance(ctx["meta"].get(rid), dict) else {}
         st = ctx["states"].get(rid) or "waiting"
@@ -2302,20 +2450,141 @@ def _swarm_card(ctx, runs, checks=None, kept=None, stats=None):
             '<span class="sw-k">Kept</span>' if won else "")
         # a row opens its run, and says so as 'Show ›' does
         go = f'<span class="sw-go" aria-hidden="true">{_ic("chev", True)}</span>'
-        items.append(f'<li><a class="{cls}" href="{_url(ctx, "/job/" + rid)}" data-nav>{inner}{go}</a></li>' if ctx["live"]
-                     else f'<li><div class="{cls}">{inner}</div></li>')
+        live = " data-live" if st in _LIVE else ""  # a run at work wears a slow sheen (rh.css)
+        items.append(f'<li><a class="{cls}" href="{_url(ctx, "/job/" + rid)}" data-nav{live}>{inner}{go}</a></li>'
+                     if ctx["live"] else f'<li><div class="{cls}"{live}>{inner}</div></li>')
     n = len(runs)
     ended = sum((ctx["states"].get(r) or "waiting") not in (*_LIVE, *_PRE) for r in runs)
     again = ""
     if ended < n:  # while a run still works, the head says how far along the swarm is, and draws it
         side = (f'{ended} of {n} finished<span class="sw-bar" role="progressbar" aria-label="Runs finished" aria-valuemin="0" '
                 f'aria-valuemax="{n}" aria-valuenow="{ended}" style="--p:{ended / n:.0%}"></span>')
-    else:  # ended: the rows below show how many; the head says only that the judge combined them, when it did
+    else:  # ended: the rows below show how many; the head says the judge combined them, when it did, and the kept work's check
         side = "Combined" if kept == "combined" else ""
+        if kept == "combined" and final:  # the combined tree's check, as a row wears it
+            ok = final == "passed"
+            side += _SEP_HTML + (f'<span class="sw-c{"" if ok else " bad"}">'
+                                 f'{"Check passed" if ok else "Check failed"}</span>')
         again = _swarm_again(ctx, runs) if ctx["live"] else ""
     body = (f'<div class="head"><h2>{_ic("swarm", True)}Swarm</h2><span class="lines">{side}</span>{again}</div>'
             f'<ul class="sw-runs">{"".join(items)}</ul>')
     return _region("j-swarm", body, "section", "out s-j-swarm", ' aria-label="Swarm runs"')
+
+
+_TEAM_ROLE = {"best": "Lead", "plan": "Plan"}
+
+
+def _team_card(ctx, jid):
+    """A layered swarm's whole team on its lead's page, drawn as a tree: the lead, its plan and managers, and each
+    manager's agents, every one with its state and time. Wires join each agent to whoever judges it; team.js draws
+    them, flowing while that agent works, and lights the path of the work each judge kept up to the lead. A flat
+    swarm (every run under the lead works) has no tree: its runs card says it all."""
+    swarms, now = ctx.get("swarms") or {}, ctx["now"]
+    runs = swarms.get(jid) or []
+    if not any(swarms.get(r) for r in runs):
+        return ""
+    seen, tally = set(), {"n": 0, "live": 0}
+
+    def node(rid, up, kept_by_up, depth):
+        seen.add(rid)
+        m = ctx["meta"].get(rid) if isinstance(ctx["meta"].get(rid), dict) else {}
+        st = ctx["states"].get(rid) or "waiting"
+        tone = "live" if st in _LIVE else "fail" if st in _FAILED else "done" if st == "done" else "wait"
+        tally["n"] += 1
+        tally["live"] += tone == "live"
+        short = rid.rsplit(".", 1)[-1]
+        role = _TEAM_ROLE.get(short) or ("Manager" if re.fullmatch(r"m\d+", short) and swarms.get(rid) else "Agent")
+        start, end = m.get("started"), m.get("updated")
+        took = (_duration(now - start) if tone == "live" and _number(start) else
+                _duration(end - start) if tone in ("done", "fail") and _number(start) and _number(end) else "")
+        word = "" if tone == "done" else _STATES.get(st, (st,))[0]
+        model = _names([m["model"]]) if m.get("model") else short
+        kept = str(m.get("kept") or "")
+        cls = f"lt-n s-{tone}" + (" kept" if kept_by_up else "")
+        inner = (f'{_ring(st, "red" if st in _FAILED else None)}<span class="lt-r">{_text(role)}'
+                 f'<span class="mono"> {_text(short)}</span></span><span class="lt-m">{_text(model)}</span>'
+                 f'<span class="lt-t">{_SEP_HTML.join(_text(x) for x in (word, took) if x)}</span>')
+        attrs = f' data-lt="{_text(rid)}" data-up="{_text(up)}" data-tone="{tone}"'
+        head = (f'<a class="{cls}" href="{_url(ctx, "/job/" + rid)}" data-nav{attrs}>{inner}</a>' if ctx["live"]
+                else f'<div class="{cls}"{attrs}>{inner}</div>')
+        kids = [k for k in swarms.get(rid, []) if k not in seen] if depth < 5 else []
+        sub = "".join(node(k, rid, tone_kept(kept, k), depth + 1) for k in kids)
+        return f'<li>{head}{f"<ul>{sub}</ul>" if sub else ""}</li>'
+
+    def tone_kept(kept, kid):
+        short = kid.rsplit(".", 1)[-1]
+        return bool(kept) and (kept == short or kept == "combined" and ctx["states"].get(kid) == "done")
+
+    tree = node(jid, "", False, 0)
+    side = f'{tally["n"]} agents' + (_SEP_HTML + f'{tally["live"]} working' if tally["live"] else "")
+    body = (f'<div class="head"><h2>{_ic("swarm", True)}Team</h2><span class="lines">{side}</span></div>'
+            f'<div class="lt" data-lt-box><svg class="lt-wires" aria-hidden="true"></svg>'
+            f'<ul class="lt-tree">{tree}</ul></div>')
+    return _region("j-team", body, "section", "out s-j-team", ' aria-label="Swarm team"')
+
+
+def _result_doc_card(ctx, jid, doc, pinned_sha):
+    """Structured RESULT.json card: state pill, pinned-head verification, checks, outputs, and verbatim refusals."""
+    if not isinstance(doc, dict):
+        return ""
+    rstate = str(doc.get("state") or "")
+    head = str(doc.get("head") or "")
+    head_badge = ""
+    if head and pinned_sha:
+        ok = head == pinned_sha
+        head_badge = (f'<span class="mono {"ok" if ok else "bad"}">'
+                      f'{"Pinned head matches" if ok else "Pinned head mismatch"} ({_text(head[:7])})</span>')
+    elif head:
+        head_badge = f'<span class="mono">{_text(head[:7])}</span>'
+    parts = [f'<div class="head"><h2>RESULT.json</h2>{_pill(rstate)}{head_badge}</div>']
+    if doc.get("summary"):
+        parts.append(f'<p class="res-sum">{_text(doc["summary"])}</p>')
+    refusals = doc.get("refusals") if isinstance(doc.get("refusals"), list) else []
+    if refusals:
+        items = "".join(f'<li>{_text(r)}</li>' for r in refusals if str(r).strip())
+        if items:
+            parts.append(f'<div class="refusal-box" role="alert"><b>Refusals</b><ul>{items}</ul></div>')
+    checks = doc.get("checks") if isinstance(doc.get("checks"), list) else []
+    if checks:
+        rows = []
+        for c in checks:
+            if not isinstance(c, dict):
+                continue
+            code = c.get("exit")
+            ok = code == 0
+            rows.append(f'<li class="chk"><span class="{"ok" if ok else "bad"}" aria-hidden="true">'
+                        f'{"✓" if ok else "✕"}</span><code>{_text(c.get("cmd", ""))}</code>'
+                        f'<span class="exit mono">exit {_text(code)}</span></li>')
+        if rows:
+            parts.append(f'<ul>{"".join(rows)}</ul>')
+    outputs = doc.get("outputs") if isinstance(doc.get("outputs"), list) else []
+    if outputs:
+        olinks = ", ".join(f'<code>{_text(o)}</code>' for o in outputs[:20])
+        parts.append(f'<p class="soft">Outputs: {olinks}</p>')
+    return _region("j-result-doc", "".join(parts), "section", "result-card", ' aria-label="RESULT.json" data-jump')
+
+
+def _diff_viewer(diff_files):
+    """Per-file collapsible inline diff viewer with +add/-del stats and [ / ] jump markers."""
+    if not isinstance(diff_files, list) or not diff_files:
+        return ""
+    tot_a = sum(int(f.get("added") or 0) for f in diff_files)
+    tot_d = sum(int(f.get("deleted") or 0) for f in diff_files)
+    blocks = []
+    for f in diff_files:
+        path = str(f.get("path") or "")
+        a, d = int(f.get("added") or 0), int(f.get("deleted") or 0)
+        stat = '<span class="mono soft">binary</span>' if f.get("binary") else (
+            f'<span class="mono"><span class="da">+{a}</span> <span class="dd">-{d}</span></span>')
+        trunc = '<p class="soft">Diff truncated inline; open raw patch to view all lines.</p>' if f.get("truncated") else ""
+        body = ('<p class="soft">Binary file changed.</p>' if f.get("binary")
+                else f'<pre class="peek diff" tabindex="0">{_peek_html(path + ".patch", str(f.get("body") or ""), whole=not f.get("truncated"))}</pre>{trunc}')
+        open_attr = " open" if len(diff_files) <= 4 else ""
+        blocks.append(f'<details class="diff-file" data-jump{open_attr}><summary><span class="mono">{_text(path)}</span>'
+                      f'{stat}</summary>{body}</details>')
+    head = (f'<div class="head"><h2>Changes ({len(diff_files)} {"file" if len(diff_files) == 1 else "files"})</h2>'
+            f'<span class="mono"><span class="da">+{tot_a}</span> <span class="dd">-{tot_d}</span></span></div>')
+    return _region("j-diff", head + "".join(blocks), "section", "diff-viewer", ' aria-label="Inline diff"')
 
 
 def _job_pane(opened, jobs, ctx, feedback, view):
@@ -2350,10 +2619,15 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     acts = []
     if ctx["live"] and not finished and not entry.mine:
         acts.append(_pause(ctx, jid))
+    if ctx["live"] and state in ("running", "stalled", "collecting") and (job.get("route") == "local-shell" or kind == "local-shell"):
+        acts.append(_kill(ctx, jid, job.get("external_id")))
     if ctx["live"] and state in (*_PRE, "stalled") and not finished:  # the states rh job cancel accepts
         acts.append(_cancel(ctx, jid, stalled=state == "stalled"))
+    if ctx["live"] and finished:
+        acts.append(_fork(ctx, jid))
     named = entry.label if entry.label != entry.title else (_lead(spec)[0] or jid)  # as the sidebar names it
-    head = _job_head(jid, kind, entry.label) if entry.dup else _job_head(named, kind)
+    head_state = "env" if entry.native else state
+    head = _job_head(jid, kind, entry.label, state=head_state) if entry.dup else _job_head(named, kind, state=head_state)
     work = []
     if feedback:
         work.append(feedback)
@@ -2417,9 +2691,17 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     result = [f'{_ring("done" if state == "done" else shown, kind=kind)}']
     status_line = [_text("Done" if state == "done" else word)]
     late = state == "stalled"
+    # quiet for over 5 min past the limit: the log card says output stopped, so the status line does not repeat it
+    quiet_log = (late and _number(opened.get("log_at")) and now - opened["log_at"] > 300
+                 and isinstance(opened.get("log"), str) and bool(opened["log"].strip()))
     if late:  # past its limit, said once, with the limit (the line under it is left out)
         limit = spec.get("timeout_min")
         status_line = [_text(f"Past its {_minutes(limit)} limit" if _number(limit) and limit > 0 else word)]
+        if _number(opened.get("log_at")):  # whether it still works or hangs: when its output last changed
+            if now - opened["log_at"] > 300:  # quiet for over 5 min: the ring dims, so the page reads stopped
+                result[0] = result[0].replace('class="st ', 'class="st quiet ', 1)
+            if not quiet_log:
+                status_line.append(_when(opened["log_at"], now, "j:quiet", pre="last output "))
     elif swarming:
         pass  # how many runs have finished is said once, by the Swarm card's head beside its bar
     elif check_rows and not all(value is True for value in check_values) or len(check_values) < len(check_rows):
@@ -2466,8 +2748,11 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     status_at, status_html = len(work), "".join(result)
     work.append(_region("job-result", status_html, "p", "job-result after-fail" if quiet else "job-result"))
     if runs:
+        team = _team_card(ctx, jid)
+        if team:
+            work.append(team)
         work.append(_swarm_card(ctx, runs, opened.get("swarm_checks"), opened.get("swarm_kept"),
-                                opened.get("swarm_stats")))
+                                opened.get("swarm_stats"), final=opened.get("swarm_final")))
     # What it needs from you, each with the form that settles it.
     cards, lead = [], True
     chat_dock = ""
@@ -2575,6 +2860,12 @@ def _job_pane(opened, jobs, ctx, feedback, view):
                              f'{copy}</span>{details}</li>')
         work.append(_region("session-files", '<ul class="session-files">' + "".join(file_rows) + '</ul>',
                             "section", "session-file-list", ' aria-label="Files produced"'))
+    res_card = _result_doc_card(ctx, jid, opened.get("result_doc"), job.get("pinned_sha"))
+    if res_card:
+        work.append(res_card)
+    diff_card = _diff_viewer(opened.get("diff_files"))
+    if diff_card:
+        work.append(diff_card)
     # A done job that gave no answer made its output: its last lines show open, as a failed one's do.
     answered = any(isinstance(opened.get(k), str) and opened[k].strip() for k in ("answer", "reply"))
     card = bool(log) and (failed or (finished and state == "done" and not answered))
@@ -2587,18 +2878,31 @@ def _job_pane(opened, jobs, ctx, feedback, view):
         # unknown length is no whole, so the card counts its own
         whole = total if total else None if opened.get("log_cut") else len(lines)
         n = whole if whole and whole > len(tail) else len(tail)
-        body = (f'<div class="head"><h2>{_ic("term", True)}{name}</h2><span class="lines mono">'
-                f'{n:,} {"line" if n == 1 else "lines"}</span></div>'
-                f'<pre class="log ended{" err" if failed else ""}" tabindex="0">{"".join(_ln(l) for l in tail)}</pre>')
+        # the count says what is hidden: a log longer than the tail shown, or a kept tail cut from one; over lines
+        # already in view it counts nothing and the head goes without it
+        count = (f'<span class="lines mono">{n:,} {"line" if n == 1 else "lines"}</span>'
+                 if opened.get("log_cut") or len(lines) > len(tail) else "")
+        err = " err" if failed else ""
+        # the rest of the log folds into the card's own foot, so one card names the output once (r27 F13): open, the
+        # whole replaces the last lines and the foot stays under it
+        rest = (f'<details class="out-more"><summary><span class="om-show">'
+                f'{f"Show last {len(lines):,} lines" if opened.get("log_cut") else "Show all"}</span>'
+                f'<span class="om-hide">Show less</span></summary><pre class="log ended{err}" tabindex="0">'
+                f'{"".join(_ln(l) for l in lines)}</pre></details>' if len(lines) > len(tail) else "")
+        body = (f'<div class="head"><h2>{_ic("term", True)}{name}</h2>{count}</div>'
+                f'<pre class="log ended{err}" tabindex="0">{"".join(_ln(l) for l in tail)}</pre>{rest}')
         work.append(_region(region, body, "section", "out", f' aria-label="{name}"'))
-    # output that fits whole in the card above has nothing more to unfold
-    if (not finished or log) and not (card and len(lines) <= _TAIL) and not (swarming and not log):
+    # a card holds its whole output in its own foot; a page without one folds the output here
+    if (not finished or log) and not card and not (swarming and not log):
         tag = f'<span class="livetag">{_dot("live", True)}live</span>' if state == "running" else ""
         last = "last " if opened.get("log_cut") else ""
-        # under a card that names the whole, the fold says only how much of it it holds: 'last 200', or nothing
+        # under a card that names the whole, the fold says only how much of it it holds: 'last 200', or nothing; a
+        # live log shows whole in the open fold, so its count stays only for a kept tail ('last N') or a log long
+        # enough to scroll (over 20 lines)
         line_count = ((f"last {len(lines):,} lines" if last else "") if card else
                       f'{len(lines)} of {total:,} lines' if total and finished else
-                      f'{last}{len(lines)} {"line" if len(lines) == 1 else "lines"}')
+                      f'{last}{len(lines)} {"line" if len(lines) == 1 else "lines"}'
+                      if finished or last or len(lines) > 20 else "")
         # The status line above keeps the run's time, so the fold names only its output; while the job runs it
         # starts open: watching the output is what the page is for until the job ends.
         output_status = ("All output" if card and not last else "Output") if log else "No output received yet"
@@ -2607,8 +2911,12 @@ def _job_pane(opened, jobs, ctx, feedback, view):
         # folded, a glyph where a file row's icon sits starts 'Output' on the file name's edge
         work_summary = (f'<summary class="worked-summary">{_ic("term", True)}'
                         f'<span class="worked-output">{output_status}</span>{tag}{count}</summary>')
-        output_body = (f'<pre class="log"{"" if finished else " data-follow"} tabindex="0">{_text(log)}</pre>' if log else
-                       '<p class="soft">The worker has not produced output yet.</p>')
+        # past its limit and quiet a while, the card says its output stopped, a hairline under its last line
+        quiet_row = (f'<span class="log-quiet">no output since {_text(_clock(opened["log_at"], now))}'
+                     f'{_SEP_HTML}{_when(opened["log_at"], now, "j:quiet", short=True)}</span>'
+                     if quiet_log else "")
+        output_body = (f'<pre class="log"{"" if finished else " data-follow"} tabindex="0">{_text(log)}{quiet_row}</pre>'
+                       if log else '<p class="soft">The worker has not produced output yet.</p>')
         worked_body = f'{work_summary}<div class="worked-content">{output_body}</div>'
         work.append(_region("j-output", worked_body, "details", "worked",
                             ' aria-label="Worked and output"' + ("" if finished else " open")))
@@ -2640,15 +2948,17 @@ def _job_pane(opened, jobs, ctx, feedback, view):
     dock = (_region(dock_region, dock_content, "section", "jd-compose session-dock", f' aria-label="{dock_label}"')
             if dock_content else "")
     dock = f'<div class="jd-dock">{dock}</div>' if dock else ""
-    lines, seen = [], None
+    lines, seen, prev_ts = [], None, None
     for ev in [e for e in opened.get("events", []) if isinstance(e, dict)][-60:]:
-        made = _event(ev, now, kind)
+        made = _event(ev, now, kind, prev_ts=prev_ts)
         if made and made[0] != seen:
             seen = made[0]
             lines.append(made[1])
+            if _number(ev.get("ts")):
+                prev_ts = ev["ts"]
     # Before it starts, its checks are its Done when and Command in the properties, so there is no receipt yet.
     started = finished or state not in _PRE
-    side = [_props(ctx, job, spec, entry, view),
+    side = [_props(ctx, job, spec, entry, view, opened=opened),
             _receipt(ctx, opened, job, spec, finished, lead and finished) if started else "", _stops(ctx, entry)]
     if lines:
         side.append(_section("j-timeline", "Timeline", _rows(lines, "rows timeline")))
@@ -2701,13 +3011,16 @@ def _ib_row(ctx, entry, picked, view=None):
     return _row(entry["key"], link, "ib-li", f' data-kind="{entry["tab"]}"')
 
 
-def _settled_row(ctx, item, picked):
+def _settled_row(ctx, item, picked, runs=1):
+    """One settled item, or the newest of `runs` asked and answered alike, which counts them (critic r25 F6)."""
     ask, _ = _ask_line(item)
     jid = item.get("job")
     note = str(item.get("resolution") or "").strip()
     note = note[:1].upper() + note[1:]  # a stored note may start lower case ("job cancelled"); the list reads in sentences
     # the outcome, then the run's id on its own line, as the rows that wait read
     sub = f'<span class="ib-why">{_text(note)}</span>' if note else ""
+    if runs > 1:
+        sub += (_SEP_HTML if sub else "") + f'<span class="ib-n">{runs} runs</span>'
     idline = f'<span class="ib-id mono">{_text(jid)}</span>' if jid else ""
     current = ' aria-current="true"' if picked else ""
     inner = (f'<span class="ib-ic">{_ic("check")}</span><span class="ib-t">{_text(ask)}</span>'
@@ -2731,12 +3044,10 @@ def _ib_job(ctx, entry, view):
     open_it = (f'<a class="btn{"" if again else " primary"}" href="{_url(ctx, "/job/" + job.id)}" data-nav>Open job</a>' if ctx["live"]
                else f'<p class="cli"><code>rh job show {_text(job.id)}</code></p>')
     bad = job.state in _FAILED
-    tail = str((view.get("tails") or {}).get(job.id) or "")
-    n = len(tail.splitlines())
-    stopped = (f'<section class="out"><div class="head"><h2>{_ic("term", True)}Where it stopped</h2>'
-               f'<span class="lines mono">{n} '
-               f'{"line" if n == 1 else "lines"}</span></div><pre class="log ended err" tabindex="0">'
-               f'{"".join(_ln(l) for l in tail.splitlines())}</pre></section>'
+    tail = _tail_lines((view.get("tails") or {}).get(job.id))
+    # the tail shows whole, so a count of it would count nothing hidden: the head is the name alone
+    stopped = (f'<section class="out"><div class="head"><h2>{_ic("term", True)}Where it stopped</h2></div>'
+               f'<pre class="log ended err" tabindex="0">{"".join(_ln(l) for l in tail)}</pre></section>'
                if tail else "")
     # a failed check reads as on the job's page: the sentence, the command and its exit code
     check = (view.get("fails") or {}).get(job.id)
@@ -2795,11 +3106,13 @@ def _ib_detail(ctx, entry, settled, view, missing, lead=None):
     ask, detail = _ask_line(item)
     who = [f'<span class="mono">{_text(jid) if jid else "harness"}</span>']
     if job:
-        who.append(f'{_SEP_HTML}<span>{_text(_platform(job.kind))}</span>')
+        who.append(f'<span>{_text(_platform(job.kind))}</span>')
     if _number(item.get("created")):
-        who.append(f'{_SEP_HTML}<span>asked at <span class="mono num">{_clock(item["created"], ctx["now"])}'
+        who.append(f'<span>asked at <span class="mono num">{_clock(item["created"], ctx["now"])}'
                    f'</span>' + (f', waiting {_when(item["created"], ctx["now"], "q:age", short=True)}' if entry else "")
                    + '</span>')
+    # each part keeps the dot that leads it, so a wrapped line can hide its leading dot (see .sl in rh.css)
+    who = [f'<span class="nowrap">{_SEP_HTML if i else ""}{part}</span>' for i, part in enumerate(who)]
     about = ""
     if job:
         link = (f'<a href="{_url(ctx, "/job/" + job.id)}" data-nav>{_text(job.title)}</a>' if ctx["live"]
@@ -2812,7 +3125,7 @@ def _ib_detail(ctx, entry, settled, view, missing, lead=None):
              _tank([], "q-water", {"octopus": {"tone": tone, "at": [0.92, 0.5]}}))
     back = (f'<a class="ib-back" href="{_url(ctx, "/inbox")}" data-nav>Inbox</a>' if ctx["live"] else "")
     head = (f'{back}<div class="q-head">{water}<div class="q-head-in">'
-            f'<p class="q-who" data-clear>{"".join(who)}</p><h2 class="q-title" id="q-h" data-clear>{_text(ask)}</h2>'
+            f'<p class="q-who sl" data-clear>{"<wbr>".join(who)}</p><h2 class="q-title" id="q-h" data-clear>{_text(ask)}</h2>'
             f'{about}</div></div>')
     parts = [f'<div class="q-msg">{_text(detail)}</div>'] if detail else []
     if entry is None:
@@ -2827,7 +3140,7 @@ def _ib_detail(ctx, entry, settled, view, missing, lead=None):
         elif kind == "chat" and jid:
             meta = ctx["meta"].get(jid) or {}
             parts.append(_chat_card(ctx, jid, {"brief": meta.get("brief", ""), "model": meta.get("model") or {}},
-                                    item, True))
+                                    item, True, titled=False))  # the pane's own heading already asks it
         elif _setup_item(item, ctx["ready"]):
             parts.append(_setup_card(ctx, view, True))
         elif _native_item(item):
@@ -2876,7 +3189,12 @@ def _inbox_pane(view, ctx, feedback):
     lead = (next((e for e in waiting if e["job"] and not e["item"]), None)
             if entry is None and settled_item is None and missing is None else None)
     rows = [_ib_row(ctx, e, (entry or lead) is not None and e["key"] == (entry or lead)["key"], view) for e in waiting]
-    done = [_settled_row(ctx, i, settled_item is not None and i["id"] == settled_item["id"]) for i in settled]
+    # settled items with the same question and outcome (a swarm's runs held alike) are one row for the newest
+    alike = {}
+    for i in settled:  # newest first, so each group's first item is its row
+        alike.setdefault((_ask_line(i)[0], str(i.get("resolution") or "").strip().lower()), []).append(i)
+    done = [_settled_row(ctx, group[0], settled_item is not None and any(i["id"] == settled_item["id"] for i in group),
+                         len(group)) for group in alike.values()]
     counts = {}
     for e in waiting:
         counts[e["tab"]] = counts.get(e["tab"], 0) + 1
@@ -2919,26 +3237,36 @@ def _palette(jobs, ctx, keys):
     order = {"needs": 0, "live": 1, "next": 2, "ended": 3, "earlier": 4, "folded": 5}
     names = {"needs": "Needs you", "live": "Live", "next": "Up next", "ended": "Ended today", "earlier": "Earlier",
              "folded": "Earlier runs of what needs you"}
+    # a finished group whose rows all share one state word says it by its heading and rings, not on every row (r26 F3)
+    words = {}
+    for j in jobs:
+        words.setdefault(group(j), set()).add(j.word)
+    quiet = {g for g, w in words.items() if g in ("ended", "earlier") and len(w) == 1}
     rows, at = [], None
     for j in sorted(jobs, key=lambda j: order[group(j)]):
         if group(j) != at:
             at = group(j)
             rows.append(f'<p class="p-sec">{names[at]}</p>')
-        rows.append(f'<a class="p-row" role="option" data-id="{_text(j.id)}" href="{_url(ctx, "/job/" + j.id)}" data-nav>'
-                    f'<span class="p-ic">{_ring(j.state, kind=j.kind, past=j.past)}</span>'
+        hue = ("red" if j.state in _FAILED else "amber") if group(j) == "needs" else None
+        same = group(j) in quiet
+        one = " one" if same and not j.dup else ""  # name and time only: one line on a phone too
+        rows.append(f'<a class="p-row{one}" role="option" data-id="{_text(j.id)}" href="{_url(ctx, "/job/" + j.id)}" '
+                    f'data-nav><span class="p-ic">{_ring(j.state, hue, j.kind, j.past)}</span>'
                     # as the sidebar names it: when names clash the id leads and the shared name moves to the grey
                     # line, which leads with the state so states form one column
                     + f'<span class="p-t">{_text(j.id if j.dup else j.label)}</span>'
-                    f'<span class="p-s"><span class="p-w">{_text(j.word)}</span>'
-                    # the time the sidebar shows, so runs of one brief tell apart at a glance
-                    + (f'<span class="p-when mono num">{_clock(j.since(), ctx["now"])}</span>' if j.since() else "")
+                    + '<span class="p-s">' + ("" if same else f'<span class="p-w">{_text(j.word)}</span>')
                     # no id or slug here (typing one still finds the row, by its data-id); only a clash names both
                     + (f'<span class="p-b">{_text(j.label)}</span>' if j.dup else "")
                     + '</span>'
-                    f'<span class="p-a">{_where(j.kind)}</span></a>')
+                    # the time the sidebar shows, in a cell of its own on the title line at every width, so every
+                    # row's time shares one edge and runs of one brief tell apart at a glance
+                    + (f'<span class="p-when mono num">{_clock(j.since(), ctx["now"])}</span>' if j.since() else "")
+                    + f'<span class="p-a">{_where(j.kind)}</span></a>')
     pages = [("today", "Today", "the jobs and who is working", "/"), ("inbox", "Inbox", "what waits on you", "/inbox")]
     if ctx["can_add"]:
         pages.append(("new", "New job", "describe it, pick where it runs", "/new"))
+        pages.append(("chat", "Chat", "talk to a model, then make it a job", "/talk"))
     pages.append(("step", "Every action as a plain form", "for when the script is off", "/actions"))
     rows.append('<p class="p-sec">Go to</p>')
     rows += [f'<a class="p-row" role="option" href="{_url(ctx, path)}"{"" if path == "/actions" else " data-nav"}>'
@@ -2967,13 +3295,18 @@ def _sidebar(ctx, view, page, wait, queue):
         new = (f'<a class="new-job" href="{_url(ctx, "/new")}" data-nav data-k="n" aria-label="New job, N">'
                f'{_ic("new")}<span>New job</span><kbd aria-hidden="true">N</kbd></a>'
                if ctx["can_add"] else "")
+        # the plain theme draws a switch between the tabs (.mode-track), as v0.1 did; the styled theme hides it
         ws = ('<div class="mode-tabs" role="tablist" aria-label="Mode">'
-              '<button type="button" role="tab" data-mode="coding" aria-selected="true">Coding</button>'
-              '<button type="button" role="tab" data-mode="research" aria-selected="false">Research</button></div>'
+              f'<button type="button" role="tab" data-mode="coding" aria-selected="true">{_ic("term", True)}Coding</button>'
+              '<span class="mode-track" aria-hidden="true"></span>'
+              f'<button type="button" role="tab" data-mode="research" aria-selected="false">{_ic("flask", True)}Research'
+              '</button></div>'
               f'<span class="ws-tools"><button type="button" class="icon-btn" data-pal aria-label="Jump to anything, ⌘K">'
               f'{_ic("search")}</button><button type="button" class="icon-btn side-collapse" data-collapse-side '
               f'aria-label="Hide the sidebar" title="Hide the sidebar">{_ic("sidebar")}</button></span>{new}')
         links = [("inbox", "Inbox", "/inbox", page.startswith("inbox"))]
+        if ctx["can_add"]:
+            links.append(("chat", "Chat", "/talk", page == "talk"))
         current = ' aria-current="page"'
         nav = "".join(f'<a href="{_url(ctx, path)}" data-nav{current if here else ""}>{_ic(icon)}<span>{word}</span>'
                       + (f'<b class="count num" data-need="{wait}" aria-label="{_need_word(wait)}">{wait}</b>'
@@ -3003,10 +3336,16 @@ def _swarm_settings(ctx):
     if not any(isinstance(m, str) for m in swarm.get("choices") or []):
         return ""
     boxes, judge_row = _swarm_rows(swarm)
+    team = _active_team(swarm)
+    row = ('<div class="team-row"><span class="team-now"><span class="soft">Team</span>'
+           f'<b data-team-name>{_text(team["name"]) if team else "Quick swarm"}</b></span>'
+           f'<button type="button" class="btn quiet small" data-team-open>{_ic("swarm", True)}Edit teams</button></div>'
+           if swarm.get("team_models") else "")
     return ('<form action="/settings/swarm" method="post" data-swarm-form>'
-            f'{_hidden(ctx, [])}<fieldset><legend>Swarm</legend>'
-            '<p class="set-hint">Start a brief with <code>/swarm</code> to run it on each model ticked here at once. '
-            f'The judge then keeps the best work.</p><div class="swarm-models">{boxes}</div>'
+            f'{_hidden(ctx, [])}<fieldset><legend>Swarm</legend>{row}'
+            '<p class="set-hint">Start a brief with <code>/swarm</code> to run the team named here. Quick swarm runs '
+            f'it on each model ticked below at once, and the judge keeps the best work.</p>'
+            f'<div class="swarm-models">{boxes}</div>'
             f'<div class="swarm-opts">{judge_row}'
             '<label class="swarm-judge"><span>Check each run</span><input type="text" name="check" class="mono" '
             f'autocomplete="off" spellcheck="false" maxlength="300" placeholder="pytest -q" '
@@ -3015,21 +3354,204 @@ def _swarm_settings(ctx):
             'them. Leave empty to judge without it.</p></fieldset></form>')
 
 
-def _settings(ctx, preset, tint="cobalt"):
+def _team_presets(swarm):
+    """The stored presets ({active, presets}) the page was given, or none."""
+    data = swarm.get("presets")
+    return data if isinstance(data, dict) and isinstance(data.get("presets"), list) else {"active": "quick", "presets": []}
+
+
+def _active_team(swarm):
+    """The active swarm preset, or None for the quick swarm (the ticks)."""
+    data = _team_presets(swarm)
+    return next((p for p in data["presets"] if isinstance(p, dict) and p.get("id") == data.get("active")), None)
+
+
+def _team_sub(preset):
+    """A team's subtitle, as team.js's sub() writes it: its lead's model, then its layers or 'side by side'."""
+    def depth(node):
+        kids = node.get("children") if isinstance(node, dict) and isinstance(node.get("children"), list) else []
+        return 1 + max((depth(k) for k in kids if isinstance(k, dict)), default=0)
+    tree = preset.get("tree") if isinstance(preset.get("tree"), dict) else {}
+    lead = _names([tree["model"]]) if isinstance(tree.get("model"), str) and tree["model"] else "No lead"
+    return f'{lead} · {f"{depth(tree)} layers" if preset.get("shape") == "vertical" else "side by side"}'
+
+
+def _team_size(preset):
+    """How many agents a preset has, as its editor draws them: every copy of every node. The lead's plan is the lead's
+    own first pass, so it is not counted again."""
+    def count(node):
+        kids = node.get("children") if isinstance(node, dict) and isinstance(node.get("children"), list) else []
+        return sum(max(1, int(k.get("count") or 1)) * count(k) for k in kids if isinstance(k, dict)) + 1
+    tree = preset.get("tree") if isinstance(preset.get("tree"), dict) else {}
+    return count(tree)
+
+
+def _team_dialog(ctx):
+    """Swarm teams: the presets, each a lead over managers over workers, edited by dragging (rh/web/team.js draws the
+    tree from the JSON here). The form only carries the token; the script sends the whole set as its data field."""
+    swarm = ctx.get("swarm") or {}
+    if not (ctx["live"] and swarm.get("team_models")):
+        return ""
+    models = []
+    for item in swarm.get("team_models") or []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            models.append({"id": item[0], "name": _names([item[0]]), "prov": item[1], "plan": item[1] == "codex"})
+    data = _team_presets(swarm)
+    seen = {m["id"] for m in models}
+    names = {}
+    for preset in data["presets"]:  # models a preset names that the policy does not list yet
+        for role in preset.get("roles") or []:
+            for m in role.get("models") or []:
+                if m not in seen:
+                    names[m] = _names([m])
+        stack = [preset.get("tree") or {}]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                if node.get("model") and node["model"] not in seen:
+                    names[node["model"]] = _names([node["model"]])
+                stack += node.get("children") or []
+    quick = {"models": [m for m in swarm.get("models") or [] if isinstance(m, str)], "judge": swarm.get("judge") or ""}
+    blob = json.dumps({"presets": data, "models": models, "names": names, "quick": quick, "template": hierarchy._roles(),
+                       "quickNames": {"models": [_names([m]) for m in quick["models"]], "judge": _names([quick["judge"]])
+                                      if quick["judge"] else ""},
+                       "icons": {p: _ic(p, True) for p in ("claude", "devin", "openai")}})
+    return ('<dialog class="team" id="team" aria-labelledby="team-title"><header><h2 id="team-title" tabindex="-1">'
+            'Swarm teams</h2><span class="team-saved" data-team-saved role="status" aria-live="polite"></span>'
+            '<form method="dialog"><button class="icon-btn x-btn" aria-label="Close swarm teams">'
+            '<span class="x-g" aria-hidden="true">×</span><span class="x-w" aria-hidden="true">Close</span></button></form></header>'
+            f'<form class="team-form" action="/settings/swarm-presets" method="post" data-team-form>{_hidden(ctx, [])}'
+            '</form><form action="/settings/swarm-active" method="post" data-team-active>'
+            f'{_hidden(ctx, [])}</form><div class="team-body" data-team-body>'
+            '<p class="soft">Turn on scripts to edit swarm teams.</p></div>'
+            f'<div id="team-data" data-json="{_text(blob)}" hidden></div></dialog>')
+
+
+def _settings(ctx, preset, tint="cobalt", theme="styled"):
     choices = "".join(f'<label><input type="radio" name="background" value="{name}"'
                       f'{" checked" if name == preset else ""}><canvas class="background-preview" data-preview="{name}" '
                       f'aria-hidden="true"></canvas><span>{name.capitalize()}</span></label>' for name in PRESETS)
     tints = "".join(f'<label class="tint" title="{name.capitalize()}"><input type="radio" name="tint" value="{name}"'
                     f'{" checked" if name == tint else ""} aria-label="{name.capitalize()}">'
                     f'<span class="tint-dot" data-tint="{name}"></span></label>' for name in TINTS)
+    # The script posts the theme like any action; the page it gets back carries another build, so it reloads whole.
+    themes = "".join(f'<option value="{name}"{" selected" if name == theme else ""}>{name.capitalize()}</option>'
+                     for name in THEMES)
+    pick = (f'<form action="/appearance" method="post" class="theme-form" data-act data-label="Theme">{_hidden(ctx, [])}<label>Theme '
+            f'<select name="theme">{themes}</select></label> <button class="btn small">Apply</button></form>')
+    looks = ('<form action="/appearance" method="post" data-appearance>'
+             f'{_hidden(ctx, [])}<fieldset><legend>Background</legend><div class="background-choices">{choices}</div>'
+             f'</fieldset><fieldset><legend>Colour</legend><div class="tint-choices">{tints}</div></fieldset></form>')
     return ('<dialog class="settings" id="settings" aria-labelledby="settings-title"><header>'
-            '<h2 id="settings-title" tabindex="-1" autofocus>Settings</h2><form method="dialog"><button class="icon-btn" aria-label="Close settings">'
-            '×</button></form></header><div class="settings-body"><form action="/appearance" method="post" '
-            'data-appearance>'
-            f'{_hidden(ctx, [])}<fieldset><legend>Background</legend><div class="background-choices">{choices}</div>'
-            f'</fieldset><fieldset><legend>Colour</legend><div class="tint-choices">{tints}</div></fieldset></form>'
+            '<h2 id="settings-title" tabindex="-1" autofocus>Settings</h2><form method="dialog"><button class="icon-btn x-btn" aria-label="Close settings">'
+            '<span class="x-g" aria-hidden="true">×</span><span class="x-w" aria-hidden="true">Close</span></button></form></header><div class="settings-body">'
+            + (looks + pick if theme == "styled" else pick) +
             f'{_swarm_settings(ctx)}<footer><button type="button" data-keys class="btn quiet small" hidden>'
-            'Keyboard shortcuts <kbd>?</kbd></button></footer></div></dialog>')
+            'Keyboard shortcuts <kbd>?</kbd></button></footer></div></dialog>' + _team_dialog(ctx))
+
+
+_TALK_ROUTES = (("local-agent", "Local agent"), ("local-shell", "Shell: runs your last message"),
+                ("codex-cloud", "Codex cloud"), ("gpt-chat", "GPT chat"))
+
+
+def _talk_pane(view, ctx, feedback):
+    """Chat: the shell rh/web/talk.js fills from /talk/api. Plain native controls; the script owns every list, and the
+    API keys input is a password field that is never given a value."""
+    policy = view.get("job_policy") if isinstance(view.get("job_policy"), dict) else {}
+    groups = []
+    for route, word in _TALK_ROUTES:
+        for prov, prov_word, models in _model_routes(policy).get(route, []):
+            label = word + (f" · {prov_word}" if prov_word else "")
+            options = "".join(f'<option value="{_text(m)}" data-route="{route}">{_text(_names([m]))}</option>'
+                              for m in models if isinstance(m, str))
+            if options:
+                groups.append(f'<optgroup label="{_text(label)}" data-route="{route}">{options}</optgroup>')
+    routes = "".join(f'<option value="{key}">{word}</option>' for key, word in _TALK_ROUTES)
+    efforts = '<option value="">Default</option>' + "".join(f'<option value="{k}">{w}</option>' for k, w in _EFFORTS)
+    close = '<form method="dialog" class="talk-x"><button>Close</button></form>'
+    # API keys live in a dialog the composer opens, so the conversation keeps the width.
+    keys = ('<dialog class="talk-dlg" data-talk-keys-dialog aria-labelledby="talk-keys-h"><header>'
+            f'<h2 id="talk-keys-h">API keys</h2>{close}</header><form method="post" action="/talk" data-talk-keys>'
+            '<p><label>Provider <select name="provider" data-talk-key-provider></select></label></p>'
+            '<p><label>Key <input type="password" name="key" autocomplete="off" required></label></p>'
+            '<p><button type="submit">Save key</button> <button type="button" data-talk-key-remove>Remove key</button></p>'
+            '<p data-talk-key-note role="status"></p></form><ul data-talk-keylist></ul></dialog>')
+    # The conversations take v0.1's sessions list: talk.js moves this into the app's sidebar, in place of the jobs,
+    # so Chat has one sidebar. Without scripts it stays here, above the conversation.
+    convs = ('<section class="talk-side" aria-labelledby="talk-h"><div class="talk-side-head"><h2 id="talk-h">Chats'
+             f'</h2><button type="button" data-talk-new aria-label="New chat" title="New chat">{_ic("new", True)}</button>'
+             '</div><ul class="talk-convs" data-talk-convs></ul></section>')
+    job = ('<dialog class="talk-dlg" data-talk-job-dialog aria-labelledby="talk-job-h"><header>'
+           f'<h2 id="talk-job-h">Make this a job</h2>{close}</header><form method="post" action="/talk" data-talk-job>'
+           f'<p><label>Route <select name="kind">{routes}</select></label> '
+           '<label><input type="checkbox" name="swarm"> Swarm</label></p>'
+           f'<p><label>Model <select name="model"><option value="">Default for the route</option>{"".join(groups)}'
+           f'</select></label> <label>Effort <select name="effort">{efforts}</select></label></p>'
+           '<p><label>Repo <input type="text" name="repo" autocomplete="off" spellcheck="false" '
+           'placeholder="optional"></label> <label>Check <input type="text" name="check" autocomplete="off" '
+           'spellcheck="false" placeholder="optional, e.g. pytest -q"></label></p>'
+           '<p><button type="submit">Make this a job</button></p><p data-talk-job-note role="status"></p>'
+           '</form></dialog>')
+    # v0.1's session header: the title, and under it, left-aligned, what can be done with an open conversation.
+    head = ('<header class="talk-head"><h1 id="talk-title" tabindex="-1" data-talk-title>New chat</h1>'
+            '<div class="talk-acts" data-talk-acts hidden><button type="button" data-talk-rename disabled>Rename</button> '
+            '<button type="button" data-talk-delete disabled>Delete</button> '
+            '<button type="button" data-talk-job-open disabled>Make this a job…</button></div></header>')
+    messages = '<ol class="talk-log" data-talk-messages role="log" aria-label="Messages"></ol>'
+    # The composer, pinned at the foot: its controls on one line (the model picker first), then the message box with
+    # Send at its bottom right; Cancel shows only while a reply runs. The system prompt is saved per conversation in
+    # its own dialog; a new conversation sends it with its first message.
+    system = ('<dialog class="talk-dlg" data-talk-system-dialog aria-labelledby="talk-system-h"><header>'
+              '<h2 id="talk-system-h">System prompt</h2></header>'
+              '<p class="talk-dlg-note">Instructions the model reads before this conversation.</p>'
+              '<textarea id="talk-system" name="system" rows="12" maxlength="65536" form="talk-system-f" '
+              'aria-labelledby="talk-system-h" placeholder="Instructions the model reads before the conversation">'
+              '</textarea><form method="dialog" id="talk-system-f" class="talk-dlg-acts">'
+              '<button value="save" data-talk-system-save>Save</button> <button value="cancel" formnovalidate>'
+              'Cancel</button> <span data-talk-system-note role="status"></span></form></dialog>')
+    composer = ('<form method="post" action="/talk" class="talk-compose" data-talk-composer><fieldset>'
+                '<legend class="sr">Message</legend><div class="talk-controls">'
+                '<label>Model <select name="route" data-talk-route><option value="">Loading…</option></select></label>'
+                '<input type="search" class="talk-model-q" data-talk-model-q placeholder="Filter models" '
+                'aria-label="Filter the models" autocomplete="off" hidden>'
+                '<button type="button" data-talk-keys-open>API keys</button>'
+                '<button type="button" data-talk-system-open aria-haspopup="dialog">System prompt</button>'
+                '<label>Pictures <input type="file" name="images" data-talk-file multiple '
+                'accept="image/png,image/jpeg,image/webp,image/gif"></label>'
+                '<span data-talk-status role="status">Loading chat…</span></div>'
+                '<ul class="talk-previews" data-talk-previews></ul><p data-talk-images-note role="status"></p>'
+                '<div class="talk-box"><label class="sr" for="talk-text">Your message</label>'
+                '<textarea id="talk-text" name="text" rows="3" placeholder="Write a message… Enter sends, Shift+Enter adds a line">'
+                '</textarea><span class="talk-send"><button type="button" data-talk-cancel hidden>Cancel</button>'
+                '<button type="submit" data-talk-send>Send</button></span></div>'
+                '<p class="talk-hint" data-talk-steer-hint hidden>Pi reads this after the reply it is writing; '
+                'Cancel stops it now.</p></fieldset></form>')
+    rename = ('<dialog class="talk-dlg" data-talk-rename-dialog aria-labelledby="talk-rename-h"><form method="dialog">'
+              '<h2 id="talk-rename-h">Rename conversation</h2><p><label>Title <input type="text" name="title" '
+              'maxlength="200" autocomplete="off"></label></p><p><button value="save">Save</button> '
+              '<button value="cancel" formnovalidate>Cancel</button></p></form></dialog>')
+    main = (f'<section class="talk-main" aria-labelledby="talk-title">{head}<p data-talk-error role="alert" hidden></p>'
+            f'<noscript><p>The chat needs JavaScript.</p></noscript>{messages}{composer}</section>')
+    return (feedback
+            # The layout rides with the page so both themes get it: the conversation's messages scroll between its
+            # header and the composer. A fieldset will not shrink below its widest control (here, the model list)
+            # unless told to, and every control stays inside the page.
+            + '<style>[data-talk] fieldset{min-width:0}[data-talk] fieldset{margin:0;padding:0;border:0}'
+              '[data-talk] :is(textarea,select,input){max-width:100%;box-sizing:border-box}'
+              '[data-talk] textarea{width:100%}'
+              '.talk{display:grid;grid-template-rows:auto minmax(0,1fr);height:100%;min-height:0}'
+              '.talk-convs{list-style:none;margin:0;padding:0}'
+              '.side .talk-side{display:flex;flex-direction:column;flex:1 1 auto;min-height:3rem}'
+              '.side .talk-convs{flex:1;min-height:0;overflow:auto}'
+              'body[data-open="talk"] .side:has(.talk-side) .lane{display:none}'
+              '.talk-main{grid-row:2;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;min-width:0;min-height:0}'
+              '.talk-head{grid-row:1}[data-talk-error]{grid-row:2}.talk-compose{grid-row:4}'
+              '.talk-log{grid-row:3;overflow:auto;min-height:0;list-style:none;margin:0;padding:0}'
+              '.talk-box{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;align-items:end}'
+              '.talk-send{display:flex;gap:4px;align-items:flex-end}'
+              '.talk-side-head,.talk-acts,.talk-controls{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}'
+              '.talk-head{padding:8px 0}.talk-head h1{margin:0}.talk-acts{margin-top:6px}</style>'
+            + f'<div class="page talk" data-talk>{convs}{main}{rename}{keys}{job}{system}</div>')
 
 
 def render(view: dict, now: float, token: str | None = None, result=None) -> str:
@@ -3049,6 +3571,7 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     can_add = live and bool(view.get("can_add"))
     box = live and bool(view.get("box")) and not opened
     compose = can_add and bool(view.get("new")) and not opened and not box
+    talk = can_add and bool(view.get("talk")) and not opened and not box
     scopes, inbox = {}, view.get("inbox", [])
     for stop in view.get("stops", []):
         scopes.setdefault(str(stop["scope"]), []).append(stop)
@@ -3170,6 +3693,9 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     elif box:
         page, title = "inbox", "Inbox · Research harness"
         pane = _inbox_pane(view, ctx, feedback)
+    elif talk:
+        page, title = "talk", "Chat · Research harness"
+        pane = _talk_pane(view, ctx, feedback)
     elif compose:
         page, title = "new", "New job · Research harness"
         pane = _home(jobs, stop_rows, loose, view, ctx, feedback, "New job")
@@ -3189,23 +3715,33 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
     if preset not in PRESETS:
         preset = "beam"
     tint = view.get("tint") if view.get("tint") in TINTS else "cobalt"
+    theme = view.get("theme") if view.get("theme") in THEMES else "plain"
+    styled = theme == "styled"
     if live:
         head = ('<noscript><meta http-equiv="refresh" content="30"></noscript>\n'
                 '<script src="/app.js" defer></script>\n')
         keys = "".join(f"<dt><kbd>{k}</kbd></dt><dd>{v}</dd>" for k, v in _KEYS)
-        extra = (_settings(ctx, preset, tint) + '<div class="toasts" aria-live="polite"></div>'
+        extra = (_settings(ctx, preset, tint, theme) + '<div class="toasts" aria-live="polite"></div>'
                  '<dialog id="keys" aria-label="Keyboard shortcuts">'
-                 f'<p class="title" tabindex="-1" autofocus>Keyboard</p><dl>{keys}</dl>'
+                 '<p class="title" tabindex="-1" autofocus>Keyboard</p>'
+                 '<input type="search" class="keys-q" data-keys-filter placeholder="Filter shortcuts" '
+                 'aria-label="Filter keyboard shortcuts" autocomplete="off" spellcheck="false">'
+                 f'<dl>{keys}</dl><p class="keys-empty soft" data-keys-empty hidden>No matching shortcuts.</p>'
                  f'<div class="foot"><a href="{_url(ctx, "/actions")}">Every action as a plain form</a>'
                  '<form method="dialog"><button class="btn">Close</button></form></div></dialog>\n'
                  + _palette(jobs, ctx, set(re.findall(r'data-k="([a-z])"', pane + side))) + "\n")
         style = _FACES + STYLE + '\n:root{--halftone-image:url(/halftone.webp);--clouds-image:url(/clouds.webp);--lens:url(#lg-lens)}'
+        if styled:
+            head = head.replace('<script src="/app.js"', '<script src="/bg.js" defer></script>\n<script src="/app.js"')
+        else:
+            style = PLAIN
     else:
-        head, extra, style = "", "", STYLE
+        head, extra, style = "", "", STYLE if styled else PLAIN
     live_marker = ' data-live-app' if live else ''
-    build = f' data-build="{BUILD}"' if live else ''
+    build = f' data-build="{BUILD}{"" if styled else "-plain"}"' if live else ''
+    hidden_models = f' data-hidden-models="{_text(json.dumps(view.get("hidden_models", [])))}"' if live else ''
     field = ('<canvas class="bg-field" aria-hidden="true"></canvas>'
-             '<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="lg-lens" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#fff" result="box"/><feGaussianBlur in="box" stdDeviation="18" result="soft"/><feColorMatrix in="soft" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1" result="field"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 0 0  -1 0 1  0 0 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gx"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 -1 0  0 0 0  0 1 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gy"/><feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0.5  0 0 0 0 1" result="rx"/><feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="ry"/><feComposite in="rx" in2="ry" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter></svg>') if live else ''
+             '<svg class="lg-defs" width="0" height="0" aria-hidden="true" focusable="false"><filter id="lg-lens" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#fff" result="box"/><feGaussianBlur in="box" stdDeviation="18" result="soft"/><feColorMatrix in="soft" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1" result="field"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 0 0  -1 0 1  0 0 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gx"/><feConvolveMatrix in="field" order="3" kernelMatrix="0 -1 0  0 0 0  0 1 0" divisor="0.03" bias="0.5" preserveAlpha="true" edgeMode="duplicate" result="gy"/><feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0.5  0 0 0 0 1" result="rx"/><feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="ry"/><feComposite in="rx" in2="ry" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter></svg>') if live and styled else ''
     sidebar_toggle = field + (f'<button class="icon-btn sidebar-toggle" type="button" aria-label="Toggle sidebar" '
                       f'aria-expanded="false" aria-controls="sidebar">{_ic("sidebar")}</button>'
                       '<div class="side-scrim" aria-hidden="true"></div>') if live else ''
@@ -3214,7 +3750,8 @@ def render(view: dict, now: float, token: str | None = None, result=None) -> str
             f'<title>{_text(title)}</title>\n'
             f'{head}<style>{style}</style>\n</head>\n<body data-now="{now:.3f}" data-open="{_text(page)}" '
             f'data-here="{_text("job:" + named if named else "")}" '
-            f'data-pace="{pace}" data-jobs="{1 if jobs else 0}" data-background="{preset}" data-tint="{tint}"{build}>\n'
+            f'data-pace="{pace}" data-jobs="{1 if jobs else 0}" data-background="{preset}" data-tint="{tint}"'
+            f'{build}{hidden_models}>\n'
             f'<div class="app">{sidebar_toggle}{side}<main class="pane" data-pane="{_text(page)}" '
             f'tabindex="-1">{pane}</main></div>\n'
             f'{extra}</body>\n</html>\n')

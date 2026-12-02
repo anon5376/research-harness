@@ -244,7 +244,8 @@ class ServeTest(unittest.TestCase):
 
     def test_fonts_come_from_the_repo_and_nothing_else_is_served_beside_them(self):
         # A face the page names that the server does not serve, a served face that is not the shipped file, a path
-        # off the fixed list answered, or a font that skips the Host check, must fail.
+        # off the fixed list answered, or a font that skips the Host check, must fail. Only the styled theme names them.
+        self.assertEqual(self.request("/appearance", {"theme": "styled"})[0], 303)
         page = self.request()[2]
         named = re.findall(r"url\((/fonts/[^)]+)\)", page)
         self.assertEqual(sorted(named), sorted(f"/fonts/{name}" for name in dashboard.FONTS))
@@ -279,6 +280,27 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(self.request("/appearance", {"background": preset})[0], 204)
             self.assertIn(f'data-background="{preset}"', self.request("/new")[2])
             self.assertEqual(config.load(self.home)["appearance"]["background"], preset)
+
+    def test_theme_defaults_to_plain_and_a_chosen_theme_persists(self):
+        # A default that is not plain, an unknown theme saved, a theme change that does not reload the page it came
+        # from, or a styled page without its stylesheet, field and script, must fail.
+        page = self.request()[2]
+        self.assertIn(dashboard.PLAIN, page)
+        self.assertNotIn('class="bg-field"', page)
+        self.assertEqual(self.request("/appearance", {"theme": "styled"}, token=False)[0], 403)
+        self.assertEqual(self.request("/appearance", {"theme": "fancy"})[0], 400)
+        self.assertNotIn("theme", (Path(self.home) / "config.toml").read_text())
+        code, headers, _ = self.request("/appearance", {"theme": "styled", "next": "/new"})
+        self.assertEqual((code, headers["Location"]), (303, f"/new?t={self.token}"))
+        self.assertEqual(config.load(self.home)["appearance"]["theme"], "styled")
+        page = self.request("/new")[2]
+        for kept in (dashboard.STYLE, 'class="bg-field"', '<script src="/bg.js" defer>'):
+            self.assertIn(kept, page)
+        code, headers, body = self.raw("/bg.js")
+        self.assertEqual((code, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
+        self.assertEqual(body.decode(), dashboard.BG_SCRIPT)
+        self.assertEqual(self.request("/appearance", {"theme": "plain"})[0], 303)
+        self.assertIn(dashboard.PLAIN, self.request()[2])
 
     def test_swarm_settings_offer_claude_and_devin_models_and_persist_a_valid_choice(self):
         page = self.request("/new")[2]
@@ -550,7 +572,7 @@ class ServeTest(unittest.TestCase):
         item = self.chat_job()
         allowed = ("https://chatgpt.com/codex", "https://chatgpt.com/")
         links = set()
-        for path in ("/", "/new", "/inbox", f"/inbox/{item}", "/job/web-job", "/job/chat-job", "/actions"):
+        for path in ("/", "/new", "/talk", "/inbox", f"/inbox/{item}", "/job/web-job", "/job/chat-job", "/actions"):
             code, _, page = self.request(path)
             self.assertEqual(code, 200, path)
             for tag in re.findall(r"<script\b[^>]*>", page):
@@ -647,7 +669,7 @@ class ServeTest(unittest.TestCase):
         # Under 200 lines and 64 KB the page has the whole log; past 64 KB it has the end, in fewer than 200 lines.
         self.local_job("short-local", log=b"one\ntwo\nthree\n")
         page = self.request("/job/short-local")[2]
-        self.assertIn('<span class="lines mono">3 lines</span>', page)
+        self.assertNotIn('class="lines', page)  # the log is whole and in view, so no count repeats it
         self.assertIn('class="job-result"', page)
         self.assertNotIn('<div class="jd-prog">', page)
         self.local_job("wide-local", log=b"".join(b"%04d " % i + b"x" * 995 + b"\n" for i in range(100)))
@@ -659,7 +681,7 @@ class ServeTest(unittest.TestCase):
         (self.home / "jobs" / "long-done" / "out.log").write_bytes(lines)
         page = self.request("/job/long-done")[2]
         self.assertIn('<span class="lines mono">401 lines</span>', page)  # the card names the whole once (r22 F7)
-        self.assertIn('<span class="lines mono">last 200 lines</span>', page)  # r24 F5: with its unit
+        self.assertIn('<span class="om-show">Show last 200 lines</span>', page)  # r24 F5, r27 F13: in the card's foot
         self.assertIn(f"Added to run on {dashboard.HERE}", page)
         code, _, page = self.request("/job/ghost")
         self.assertEqual(code, 404)
@@ -784,6 +806,63 @@ class ServeTest(unittest.TestCase):
         with self.ledger() as led:
             self.assertIsNone(led.job("do-more.best"))
 
+    def test_a_hierarchy_preset_runs_a_plan_then_teams_then_their_managers_then_the_lead(self):
+        # Settings > Swarm presets: a vertical team. The lead plans first; each worker reads that plan and runs with
+        # its role's system prompt; each manager judges its own team; the lead judges the managers and lists the plan,
+        # so its page shows the whole team.
+        from rh import hierarchy
+        config.set_value("swarm.check", "python3 -I tests/run.py", self.cfg["home"])
+        self.cfg.update(config.load(self.cfg["home"]))
+        w = lambda m: {"role": "worker", "model": m, "effort": "", "count": 1, "children": []}  # noqa: E731
+        team = {"id": "deep", "name": "Deep", "shape": "vertical", "plan": True, "roles": hierarchy._roles(),
+                "tree": {"role": "lead", "model": "claude-opus-5-5", "effort": "max", "count": 1, "children": [
+                    {"role": "manager", "model": "swe-2-max", "effort": "", "count": 1,
+                     "children": [w("swe-2-max"), w("swe-2-flash-high")]},
+                    {"role": "manager", "model": "swe-2-high", "effort": "", "count": 1, "children": [w("swe-2-high")]}]}}
+        code, _, _ = self.request("/settings/swarm-presets", {"data": json.dumps({"active": "deep", "presets": [team]})})
+        self.assertEqual(code, 204)
+        with patch("rh.serve.shutil.which", side_effect=lambda name: f"/usr/local/bin/{name}"):
+            code, headers, _ = self.request("/job", {"id": "", "kind": "local-agent", "brief": "/swarm Fix the typo"})
+        self.assertEqual(code, 303)
+        self.assertEqual(headers["Location"], "/job/fix-the-typo.best?t=" + self.token)
+        with self.ledger() as led:
+            jobs = {j["id"].split(".", 1)[1]: j["spec"] for j in led.jobs() if j["id"].startswith("fix-the-typo.")}
+        self.assertEqual(sorted(jobs), ["best", "m1", "m2", "plan", "w1", "w2", "w3"])
+        home = Path(self.cfg["home"])
+        arg = lambda spec, flag: [spec["command"][i + 1] for i, a in enumerate(spec["command"]) if a == flag]  # noqa: E731
+        self.assertTrue(jobs["plan"]["brief"].startswith(hierarchy.PLAN_ASK))
+        self.assertIn("lead agent", arg(jobs["plan"], "--role")[0])
+        for wid in ("w1", "w2", "w3"):
+            self.assertEqual(jobs[wid]["after"], ["fix-the-typo.plan"])
+            self.assertEqual(arg(jobs[wid], "--context"), [str(home / "runs" / "fix-the-typo.plan" / "answer.md")])
+            self.assertIn("worker agent", arg(jobs[wid], "--role")[0])
+            self.assertEqual(jobs[wid]["brief"], "Fix the typo")
+        self.assertEqual((jobs["m1"]["after"], jobs["m1"]["after_any"]), (["fix-the-typo.w1", "fix-the-typo.w2"], True))
+        self.assertEqual(arg(jobs["m1"], "--swarm"), [str(home / "runs" / f"fix-the-typo.{x}") for x in ("w1", "w2")])
+        self.assertEqual(arg(jobs["m1"], "--check"), ["python3 -I tests/run.py"])
+        self.assertEqual(jobs["m2"]["after"], ["fix-the-typo.w3"])
+        self.assertEqual(jobs["best"]["after"], ["fix-the-typo.plan", "fix-the-typo.m1", "fix-the-typo.m2"])
+        self.assertEqual(arg(jobs["best"], "--swarm"), [str(home / "runs" / f"fix-the-typo.{x}") for x in ("m1", "m2")])
+        self.assertEqual(jobs["best"]["command"][2:4], ["claude", "/usr/local/bin/claude"])
+        self.assertEqual(arg(jobs["best"], "--effort"), ["max"])
+        # a preset that names a model the policy does not allow starts nothing, and says which agent
+        code, _, _ = self.request("/settings/swarm-active", {"active": "astra-lead"})
+        self.assertEqual(code, 400)  # 'deep' replaced the defaults, so there is no such preset
+        hierarchy.save(self.cfg["home"], {**hierarchy.defaults(), "active": "astra-lead"})
+        with patch("rh.serve.shutil.which", side_effect=lambda name: f"/usr/local/bin/{name}"):
+            code, headers, _ = self.request("/job", {"id": "", "kind": "local-agent", "brief": "/swarm Do more"})
+        self.assertEqual((code, headers["Location"].split("?")[0]), (303, "/new"))  # back to the form, with why
+        self.assertIn("swarm preset Astra lead: its lead (plan): model gpt-6.2-astra is not in the model policy",
+                      html.unescape(self.request("/new")[2]))
+        with self.ledger() as led:
+            self.assertIsNone(led.job("do-more.best"))
+        # bad presets are refused with the reason, as plain text
+        code, headers, page = self.request("/settings/swarm-presets", {"data": json.dumps({"presets": [{"id": "Bad"}]})})
+        self.assertEqual((code, headers["Content-Type"]), (400, "text/plain; charset=utf-8"))
+        self.assertIn("bad preset id", page)
+        code, _, _ = self.request("/settings/swarm-active", {"active": "quick"})
+        self.assertEqual((code, hierarchy.load(self.cfg["home"])["active"]), (204, "quick"))
+
     def test_the_swarm_again_form_posts_a_goal_add(self):
         # The ended Swarm card's 'Swarm again' form posts the fields its page renders: the composer's /job post
         # with '/swarm ' back in front of the runs' brief. Through _action they must send `rh goal add` of the
@@ -853,6 +932,59 @@ class ServeTest(unittest.TestCase):
                       rows["w1"])
         self.assertNotIn("sw-d", rows["w2"])
 
+    def test_a_swarms_judge_page_carries_the_kept_results_check(self):
+        # A judge's swarm-result.json can carry the harness's check on what it kept: when the judge combined runs,
+        # the page data's swarm_final holds it and the Swarm card's head reads 'Combined · Check passed/failed'.
+        for jid, after, after_any in (("swarm-fix.w1", [], False), ("swarm-fix.w2", [], False),
+                                      ("swarm-fix.best", ["swarm-fix.w1", "swarm-fix.w2"], True)):
+            spec = contract.normalize({"id": jid, "kind": "local-shell", "brief": "Fix the typo.",
+                                       "command": ["true"], "after": after, "after_any": after_any})
+            with self.ledger() as led:
+                led.add_job(spec)
+                for step in ("ready", "launching", "running"):
+                    led.set_state(jid, step)
+                led.finish(jid, "done", {"route": "local-shell", "checks": [], "model_requested": None,
+                                         "model_served": None, "ended": time.time(), "detail": "ok"})
+        run = self.home / "runs" / "swarm-fix.best"
+        run.mkdir(parents=True)
+        head = lambda page: re.search(r'data-region="j-swarm".*?<div class="head">(.*?)</div>',  # noqa: E731
+                                      page, re.S).group(1)
+        (run / "swarm-result.json").write_text(json.dumps({"kept": "combined", "check": "passed"}),
+                                               encoding="utf-8")
+        code, _, page = self.request("/job/swarm-fix.best")
+        self.assertEqual(code, 200)
+        self.assertIn("Combined" + dashboard._SEP_HTML + '<span class="sw-c">Check passed</span>', head(page))
+        (run / "swarm-result.json").write_text(json.dumps({"kept": "combined", "check": "failed: exit 1"}),
+                                               encoding="utf-8")
+        page = self.request("/job/swarm-fix.best")[2]
+        self.assertIn('<span class="sw-c bad">Check failed</span>', head(page))
+        # a result the harness never checked leaves the head's 'Combined' to say it alone
+        (run / "swarm-result.json").write_text(json.dumps({"kept": "combined"}), encoding="utf-8")
+        page = self.request("/job/swarm-fix.best")[2]
+        self.assertNotIn('class="sw-c', head(page))
+
+    def test_a_failed_swarms_judge_still_names_the_run_it_kept(self):
+        # A judge whose kept work failed the check ends failed, not done; its swarm-result.json still says what it
+        # kept, so the swarm is named by that run's work all the same.
+        for jid, after, after_any in (("swarm-fix.w1", [], False), ("swarm-fix.w2", [], False),
+                                      ("swarm-fix.best", ["swarm-fix.w1", "swarm-fix.w2"], True)):
+            spec = contract.normalize({"id": jid, "kind": "local-shell", "brief": "Fix the typo.",
+                                       "command": ["true"], "after": after, "after_any": after_any})
+            with self.ledger() as led:
+                led.add_job(spec)
+                for step in ("ready", "launching", "running"):
+                    led.set_state(jid, step)
+                led.finish(jid, "failed" if jid == "swarm-fix.best" else "done",
+                           {"route": "local-shell", "checks": [], "model_requested": None,
+                            "model_served": None, "ended": time.time(), "detail": "ok"})
+        run = self.home / "runs" / "swarm-fix.best"
+        run.mkdir(parents=True)
+        (run / "swarm-result.json").write_text(json.dumps({"kept": "swarm-fix.w1", "check": "failed: exit 1"}),
+                                               encoding="utf-8")
+        meta = self.serve._meta({"home": str(self.home)})[0]
+        self.assertEqual(meta["swarm-fix.best"]["state"], "failed")
+        self.assertEqual(meta["swarm-fix.best"]["kept"], "swarm-fix.w1")
+
     def test_refused_new_job_returns_to_the_form_with_the_draft(self):
         cases = ({"id": "Bad Name", "kind": "codex-cloud", "brief": "x <b>"},
                  {"id": "bad-quote", "kind": "local-shell", "brief": "x <b>", "command": "echo 'open"},
@@ -878,6 +1010,24 @@ class ServeTest(unittest.TestCase):
         page = self.request("/new")[2]
         self.assertNotIn("x &lt;b&gt;</textarea>", page)
         self.assertNotIn('value="fine-job"', page)
+
+    def test_a_stalled_jobs_page_says_when_its_output_last_changed(self):
+        spec = contract.normalize({"id": "stuck-two", "kind": "local-shell", "brief": "Index.", "command": ["true"],
+                                   "timeout_min": 60})
+        with self.ledger() as led:
+            led.add_job(spec)
+            for step in ("ready", "launching", "running"):
+                led.set_state("stuck-two", step)
+            led.set_state("stuck-two", "stalled", "no finish after 60 min")
+        log = self.home / "jobs" / "stuck-two" / "out.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("indexing\n", encoding="utf-8")
+        then = time.time() - 120  # still fresh: past 5 min quiet the log card says it once instead
+        os.utime(log, (then, then))
+        code, _, page = self.request("/job/stuck-two")
+        self.assertEqual(code, 200)
+        self.assertRegex(page, r'data-t="%d(\.\d+)?" data-tk="[^"]*" data-pre="last output ">last output 2 min ago'
+                         % int(then))
 
     def test_cancel_only_stops_a_job_that_has_not_started_or_has_stalled(self):
         self.local_job("queued-one", "ready")
@@ -1140,6 +1290,55 @@ class ServeTest(unittest.TestCase):
         self.assertIn('<div class=\"user-message\"><span class=\"um-t\">now the install part</span></div>', page)
         self.assertEqual(re.findall(r'<div class="user-message"><span class="um-t">([^<]*)</span></div>', page),
                          ["Tidy the README.", "now the install part"])  # each ask once, no "Follow-up:" glue
+
+    def test_devin_catalog_offers_exact_variants_without_authorizing_them(self):
+        fusion = "fusion-claude-opus-5-5-high-fast-sidekick-gpt-5-6-luna-high-priority"
+        catalog = {"families": [
+            {"slug": "fusion", "family_label": "Fusion", "variants": [
+                {"model_uid": fusion, "label": "Fusion (Claude Opus 5.5 High Fast + GPT-5.6 Luna High Priority)",
+                 "cost_summary": "API pricing"},
+            ]},
+            {"slug": "gpt-5.6-luna", "family_label": "GPT-5.6 Luna", "variants": [
+                {"model_uid": "gpt-5-6-luna-high", "label": "GPT-5.6 Luna High"},
+                {"model_uid": "gpt-5-6-luna-high-priority", "label": "GPT-5.6 Luna High Priority"},
+            ]},
+        ]}
+        result = subprocess.CompletedProcess([], 0, json.dumps(catalog), "")
+        with patch("rh.serve.shutil.which", return_value="/usr/local/bin/devin"), \
+             patch("rh.serve.subprocess.run", return_value=result) as cli:
+            self.assertEqual(self.request("/models/devin", token=False)[0], 403)
+            code, _, body = self.request("/models/devin")
+            self.assertEqual(code, 200)
+            cli.assert_called_once()
+            self.assertEqual(cli.call_args.args[0][1:], ["models", "list", "--format", "json"])
+        models = json.loads(body)
+        self.assertEqual(models["fusion"], [
+            {"id": fusion, "lead": "Claude Opus 5.5", "effort": "high", "pair": "claude-opus-5-5/gpt-5-6-luna-high",
+             "sidekick": "GPT-5.6 Luna High", "fast": True, "price": "API pricing"},
+        ])
+        self.assertEqual(models["families"][0]["variants"][-1]["id"], "gpt-5-6-luna-high-priority")
+        self.assertTrue(models["families"][0]["variants"][-1]["fast"])
+        self.assertEqual({(v["effort"], v["edition"]) for v in models["families"][0]["variants"]},
+                         {("high", "gpt-5-6-luna")})
+        with patch("rh.serve.shutil.which", return_value="/usr/local/bin/devin"):
+            self.request("/job", {"id": "blocked-fusion", "kind": "local-agent", "model": fusion, "brief": "test"})
+        with self.ledger() as led:
+            self.assertIsNone(led.job("blocked-fusion"))
+
+    def test_composer_visibility_survives_a_new_server_and_keeps_a_model_per_route(self):
+        settings = "/settings/models"
+        model = {"model": "codex-cloud/openai/gpt-6.1-sol", "visible": "0"}
+        self.assertEqual(self.request(settings, model, token=False)[0], 403)
+        self.assertEqual(self.request(settings, model)[0], 204)
+        self.assertEqual(self.request(settings, {**model, "model": "codex-cloud/openai/gpt-6.1-terra"})[0], 400)
+        self.assertEqual(config.load(self.home)["composer"]["hidden_models"], [model["model"]])
+        server, url = self.serve.make_server(config.load(self.home), token=self.token, checks=False)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.assertIn('data-hidden-models="[&quot;codex-cloud/openai/gpt-6.1-sol&quot;]"',
+                      self.request(origin=url.split("/?")[0])[2])
 
     def test_setup_saves_the_environment_and_closes_its_step(self):
         # An environment ID that reaches the config unchecked, or a setup step left open after it is done, must fail.

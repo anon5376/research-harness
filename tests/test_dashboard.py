@@ -57,7 +57,7 @@ def contrast(a, b):
 
 TOKEN = "serve-token-1"
 ROUTES = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", "/tick", "/job", "/job/cancel",
-          "/checks", "/again", "/setup", "/handoff", "/appearance")
+          "/job/fork", "/checks", "/again", "/setup", "/handoff", "/appearance")
 UNSEEN = {"id": 10, "kind": "operator-step", "job": None, "action": supervisor.ENV_STEP.format(env="research-harness"),
           "detail": "codex cloud answered: cloud exec exited 1: Error: environment 'research-harness' not found; run "
                     "`codex cloud` to list available environments. Cloud jobs wait and launch by themselves",
@@ -86,6 +86,27 @@ def live_view():
     view["recent"].append({"id": "broke-job", "state": "failed", "paused": False, "detail": "command exited 2",
                            "external_id": "4242"})
     return {**view, "can_add": True, "checks": {"mode": "on", "pid": None, "failed": None}}
+
+
+def layered_view(flat=False):
+    """A preset's team mid-run: the lead planned; manager m1's agents w1 (done) and w2 (running); manager m2 kept w3
+    over w4, which failed; the lead waits on the plan and both managers. `flat` drops the managers' teams."""
+    view = live_view()
+    states = {"t.plan": "done", "t.w1": "done", "t.w2": "running", "t.m1": "waiting", "t.w3": "done",
+              "t.w4": "failed", "t.m2": "done", "t.best": "waiting"}
+    view["live"] = [{"id": "t.w2", "state": "running", "paused": False, "detail": "", "external_id": None}]
+    view["not_started"] = [{"id": j, "state": "waiting", "paused": False, "detail": "", "external_id": None}
+                           for j in ("t.m1", "t.best")]
+    view["recent"] = [*view["recent"], *({"id": j, "state": st, "paused": False, "detail": "", "external_id": None}
+                                         for j, st in states.items() if st in ("done", "failed"))]
+    base = {"brief": "Fix the typo", "kind": "local-agent", "created": NOW - 900, "started": NOW - 600,
+            "updated": NOW - 120, "goal": "t", "model": "swe-2-max"}
+    meta = {j: {**base, "state": st} for j, st in states.items()}
+    meta["t.m1"].update(after=[] if flat else ["t.w1", "t.w2"], model="claude-opus-5-5")
+    meta["t.m2"].update(after=[] if flat else ["t.w3", "t.w4"], kept="w3", model="swe-2-high")
+    meta["t.best"]["after"] = ["t.plan", "t.m1", "t.m2"]
+    view["meta"] = {**view.get("meta", {}), **meta}
+    return view if flat else opened(view, "t.best", kind="local-agent", state="waiting")
 
 
 def opened(view, jid, **job):
@@ -202,6 +223,35 @@ def primaries(html):
 
 
 class ListsTest(unittest.TestCase):
+    def test_a_reading_preamble_or_code_never_names_a_run(self):
+        # load test: three runs were listed as "I've read rh/gitx.py, its callers…", "Read rh/privacy.py and tests/…
+        # fully, plus…" and "Fair enough"; each one's next line, a bold Bug heading, says what it found
+        self.assertEqual(dashboard.answer_head(
+            "I've read `rh/gitx.py`, its callers (`collect.py`, `cli.py`) and the tests. One line stands out.\n\n"
+            "**Bug — `rh/gitx.py:59`, in `commit_branch`:**\n```python\ngit(worktree, \"checkout\")\n```\n"
+            "**Triggering state:** land."), "Bug in rh/gitx.py in commit_branch")
+        self.assertEqual(dashboard.answer_head(
+            "Read `rh/privacy.py` and `tests/test_privacy.py` fully, plus the hook.\n"
+            "**Bug: `rh/privacy.py:82` — the leading `\\b` in `_ACCOUNT`.**\nInput: x"),
+            "Bug in rh/privacy.py: the leading \\b in _ACCOUNT")
+        self.assertEqual(dashboard.answer_head(
+            "Fair enough — the code path is clear from reading anyway.\n**Bug: `rh/collect.py:60`** — "
+            "`raw = rp.read_text()`"), "Bug in rh/collect.py")  # a line of code after the path is no name
+        self.assertEqual(dashboard.answer_head("```python\nx = 1\n```\nFixed the loop"), "Fixed the loop")
+        self.assertEqual(dashboard.answer_head("**Bug:** `rh/oslock.py:20` — `fd = os.open(path, 0)`"), "Bug in rh/oslock.py")
+        # critic r26 F1 (high): a name never starts with a path or a lowercase fragment
+        self.assertEqual(dashboard.answer_head("**Bug:** `rh/contract.py` lines 166–175 (the `after` loop in `preflight`)."),
+                         "Bug in rh/contract.py lines 166–175 (the after loop in preflight)")
+        self.assertEqual(dashboard.answer_head("the label is renamed"), "The label is renamed")
+        # a code name keeps its case: capitalising it would name something else
+        self.assertEqual(dashboard.answer_head("`_recent` counts each swarm once"), "_recent counts each swarm once")
+        self.assertEqual(dashboard.answer_head("`commit_branch` lands on a detached HEAD"),
+                         "commit_branch lands on a detached HEAD")
+        # an imperative that starts with Read or Right is what was done, and still names the run
+        self.assertEqual(dashboard.answer_head("**Read RESULT.json as bytes so non-UTF-8 files end failed.**"),
+                         "Read RESULT.json as bytes so non-UTF-8 files end failed")
+        self.assertEqual(dashboard.answer_head("Right-aligned the ETA"), "Right-aligned the ETA")
+
     def test_a_done_run_is_named_by_what_its_agent_said(self):
         # One brief run many times reads as many runs: each done one is named by its answer's first line.
         self.assertEqual(dashboard.answer_head("**Reject a job whose `accept` is a list — untested: I could not**\n\nWhy"),
@@ -227,7 +277,7 @@ class ListsTest(unittest.TestCase):
         # and what is left starts as a sentence does (critic r10 F3)
         self.assertEqual(dashboard.answer_head("Done — renamed the label to Run"), "Renamed the label to Run")
         self.assertEqual(dashboard.answer_head("Done. · fixed it"), "Fixed it")
-        self.assertEqual(dashboard.answer_head("rh/serve.py — x"), "x")  # no status word stripped: left as written
+        self.assertEqual(dashboard.answer_head("rh/serve.py — x"), "X")  # the words after a lone path, in sentence case
         # a label is cut by the list's ellipsis, which would cut a line number to a false ':1…': the number goes whole
         self.assertEqual(dashboard.answer_head("The label is renamed at rh/dashboard.py:1623"),
                          "The label is renamed at rh/dashboard.py")
@@ -309,6 +359,28 @@ class ListsTest(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertIn("Write the notes", row.group(0))
 
+    def test_a_layered_swarm_draws_its_whole_team_on_the_lead_page(self):
+        # A preset's team runs in layers: the lead's page must show who reports to whom, with each agent's state,
+        # and light the work each judge kept; a flat swarm keeps its runs card alone.
+        page = dashboard.render(layered_view(), NOW, token=TOKEN)
+        card = re.search(r'data-region="j-team".*?</section>', page, re.S).group(0)
+        self.assertIn("8 agents", text(card))
+        self.assertIn("1 working", text(card))
+        tree = re.search(r'<ul class="lt-tree">(.*)</ul></div>', card, re.S).group(1)
+        m1 = re.search(r'data-lt="t.m1".*?</ul>', tree, re.S).group(0)  # the manager's own team sits under it
+        self.assertIn('data-lt="t.w1"', m1)
+        self.assertIn('data-lt="t.w2"', m1)
+        self.assertNotIn('data-lt="t.w3"', m1)
+        self.assertIn('data-lt="t.w2" data-up="t.m1" data-tone="live"', tree)
+        self.assertIn('data-lt="t.w4" data-up="t.m2" data-tone="fail"', tree)
+        self.assertRegex(tree, r'class="lt-n s-done kept"[^>]*data-lt="t.w3"')  # m2 kept w3
+        self.assertNotRegex(tree, r'class="[^"]*kept"[^>]*data-lt="t.w4"')
+        for word in ("Lead", "Plan", "Manager", "Agent", "SWE-2 Max", "Claude Opus 5.5", "Running"):
+            self.assertIn(word, text(card))
+        self.assertIn('href="/job/t.w2?t=', card)
+        flat = opened(layered_view(flat=True), "t.best", kind="local-shell", state="waiting")
+        self.assertNotIn('data-region="j-team"', dashboard.render(flat, NOW, token=TOKEN))
+
     def test_a_swarm_is_one_row_and_its_judge_page_lists_each_run(self):
         # The runs of a /swarm are the judge's work, not jobs of their own: a sidebar row per run, a judge page
         # that only says "waiting for fix.w2", or a swarm that reads "Up next" while its runs work, must fail.
@@ -338,6 +410,9 @@ class ListsTest(unittest.TestCase):
         # a done run's ring already says it: its row shows the time alone, with no "Done" said a second time
         self.assertNotIn("Done", text(card))
         self.assertIn('href="/job/fix.w1?t=', card)
+        # the run at work wears the sheen; the finished one does not
+        self.assertRegex(card, r'href="/job/fix\.w2\?t=[^"]*" data-nav data-live>')
+        self.assertNotRegex(card, r'href="/job/fix\.w1\?t=[^"]*" data-nav data-live>')
         self.assertIn("keeps the best work once every run has ended", text(page))
         self.assertNotIn("waiting for fix.w2", page)
         status = re.search(r'data-region="job-result".*?</p>', page, re.S).group(0)
@@ -626,6 +701,35 @@ class ListsTest(unittest.TestCase):
         self.assertNotIn("sw-again", card(page))
         self.assertNotIn('data-k="w"', page)
 
+    def test_a_combined_swarms_head_carries_the_final_trees_check(self):
+        # When the judge combined its runs there is no one run's row to carry the check the harness ran on the
+        # combined tree, so the head's 'Combined' does, in the same chip a row uses; a result the harness never
+        # checked leaves 'Combined' to say it alone.
+        view = live_view()
+        base = {"brief": "Fix the typo", "kind": "local-shell", "created": NOW - 300, "started": NOW - 290,
+                "goal": "fix", "timeout_min": 90}
+        view["recent"] = [*view["recent"], {"id": "fix.best", "state": "done", "paused": False, "detail": "",
+                                            "external_id": None}]
+        view["meta"] = {**view.get("meta", {}),
+                        "fix.w1": {**base, "state": "done", "updated": NOW - 230, "model": "swe-2-max"},
+                        "fix.w2": {**base, "state": "done", "updated": NOW - 235, "model": "swe-2-flash-high"},
+                        "fix.best": {**base, "state": "done", "updated": NOW - 200, "model": "swe-2-max",
+                                     "after": ["fix.w1", "fix.w2"]}}
+        done = opened(view, "fix.best", kind="local-shell", state="done")
+        done["open"]["swarm_kept"] = "combined"
+        head = lambda page: re.search(r'data-region="j-swarm".*?<div class="head">(.*?)</div>',  # noqa: E731
+                                      page, re.S).group(1)
+        done["open"]["swarm_final"] = "passed"
+        page = dashboard.render(done, NOW, token=TOKEN)
+        self.assertIn("Combined" + dashboard._SEP_HTML + '<span class="sw-c">Check passed</span>', head(page))
+        done["open"]["swarm_final"] = "failed: exit 1"
+        page = dashboard.render(done, NOW, token=TOKEN)
+        self.assertIn("Combined" + dashboard._SEP_HTML + '<span class="sw-c bad">Check failed</span>', head(page))
+        del done["open"]["swarm_final"]
+        page = dashboard.render(done, NOW, token=TOKEN)
+        self.assertIn('<span class="lines">Combined</span>', head(page))
+        self.assertNotIn('class="sw-c', head(page))
+
     def test_an_answers_attachments_open_from_one_side(self):
         # Under an answer the file row opened from a trailing 'Preview ›' and the folded Output below it from a
         # leading '›', 24px apart, so they read as unrelated (critic r10 F6). Folded, Output is a row like the file's,
@@ -719,9 +823,12 @@ class ListsTest(unittest.TestCase):
         top = re.search(r'<span class="top-meta mono">.*?</span></span>', busy, re.S).group(0)
         self.assertNotIn("settled", text(top))
         self.assertIn("Settled today", text(busy))
-        # r24 F1: a settled row steps back as a unit: its reason and id lines sit a step under its grey title
+        # r24 F1: a settled row steps back as a unit: its reason and id lines sit a step under its grey title.
+        # r26 F6: and still read at AA, 4.5:1 or more on a raised (hovered or picked) row: #7f8594 is 4.6:1 on
+        # #1c1c1f and 5.2:1 on the page; #737a8a was 4.4:1
         for sel in (".ib.done .ib-s", ".ib.done .ib-id"):
-            self.assertIn("color: #737a8a", dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0])
+            self.assertIn("color: #7f8594", dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0])
+        self.assertIn("color: #8b92a3", dashboard.STYLE.split("\n.ib.done .ib-t {", 1)[1].split("}", 1)[0])
 
     def test_the_swarm_line_opens_the_swarms_models(self):
         # r19 F3: in swarm mode the model picker stepped aside for grey text, so the one row of controls had a line
@@ -841,6 +948,23 @@ class ListsTest(unittest.TestCase):
         rule = dashboard.STYLE.split("\n.swarm-x {", 1)[1].split("}", 1)[0]
         self.assertIn("border: 1.5px solid #6e7383", rule)
 
+    def test_every_swarm_tick_list_leads_with_its_box(self):
+        # r27 F12: the same tick list put its box on the left in Settings (moved there by an 'order' rule) and on the
+        # right in the composer's /swarm popover. Every row now leads with its 16px box, in the markup, so both lists
+        # draw box, glyph, name and no stylesheet rule reorders them.
+        page = dashboard.render({**live_view(), "swarm": {"models": ["swe-2-max"], "judge": "swe-2-max",
+                                                          "choices": ["swe-2-max", "swe-2-high", "claude-opus-5-5"]}},
+                                NOW, token=TOKEN)
+        settings = re.search(r'<dialog class="settings".*?</dialog>', page, re.S).group(0)
+        pop = re.search(r'<div class="swarm-pop".*?</details>', page, re.S).group(0)
+        for where, part in (("settings", settings), ("popover", pop)):
+            rows = re.findall(r'<label class="swarm-m">.*?</label>', part, re.S)
+            self.assertEqual(len(rows), 3, where)
+            for row in rows:
+                self.assertRegex(row, r'^<label class="swarm-m"><input type="checkbox"[^>]*><span class="swarm-x" '
+                                      r'aria-hidden="true"></span><svg', where)
+        self.assertNotRegex(dashboard.STYLE, r'\.swarm-x \{[^}]*(?<![\w-])order:')
+
     def test_settings_names_the_fusion_pair_and_its_cost_as_the_picker_does(self):
         # A settings row that says only 'Fusion', hiding which pair and which paid API a swarm would run, must fail.
         # r21 F9: cost is said once, by the group's head ('Fusion · API' as 'SWE-2 · Free'), not by a chip on a row.
@@ -868,8 +992,8 @@ class ListsTest(unittest.TestCase):
 
     def test_settings_shows_every_swarm_group_when_it_opens(self):
         # r23 F3: a fourth tick group still started at the sheet's foot, and the ticks sat in a filled, bordered box
-        # inside the sheet. In Settings the ticks sit on the sheet (no box), rows are 28px, group heads 24px, and the
-        # Colour swatches share their label's row. The composer's popover keeps its own box.
+        # inside the sheet. In Settings the ticks sit on the sheet (no box), rows are 28px, group heads 24px. The
+        # composer's popover strips the box too.
         rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
         box = rule(".settings .swarm-models")
         for spec in ("padding: 0", "border: 0", "background: none"):
@@ -889,11 +1013,8 @@ class ListsTest(unittest.TestCase):
         self.assertIn("padding-left: 0", rule(".settings .swarm-opts + .set-hint"))
         # r24 F7: each box sat ~440px right of its name across a 28px row with nothing joining them; a square box sits
         # beside its label, as macOS lists put it: box, glyph, name, 8px apart, on the sheet's text edge
-        self.assertIn("order: -1", rule(".settings .swarm-m > .swarm-x"))
+        # (the box leads in the markup now, in Settings and the popover alike: r27 F12)
         self.assertIn("gap: 8px", rule(".settings .swarm-m"))
-        legend = rule(".settings fieldset:has(.tint-choices) > legend")
-        for spec in ("float: left", "line-height: 24px"):
-            self.assertIn(spec, legend)
 
     def test_settled_inbox_rows_step_back(self):
         # r23 F1: settled rows wore the white 15px title, row height and id line of the rows that need you; only the
@@ -937,7 +1058,7 @@ class ListsTest(unittest.TestCase):
         code = code[:code.index("\n}\n") + 3]
         cases = json.dumps([[n, j] for n, j, _ in self.SWARM_LINES])
         out = subprocess.run(["node", "-e", code + f"console.log(JSON.stringify({cases}.map(([n, j]) => swarmLine(n, j))))"],
-                             capture_output=True, text=True, timeout=30, check=True).stdout
+                             capture_output=True, text=True, encoding="utf-8", timeout=30, check=True).stdout
         self.assertEqual(json.loads(out), [line for _, _, line in self.SWARM_LINES])
 
     def test_the_swarm_ticks_list_devin_as_the_picker_does(self):
@@ -959,6 +1080,134 @@ class ListsTest(unittest.TestCase):
         only = dashboard._swarm_rows({**swarm, "choices": ["swe-2-max", "swe-2-high"]})[0]
         self.assertIn('<p class="swarm-g">SWE-2 · Free</p>', only)
         self.assertNotIn(">Fusion", only)
+
+    def test_swarm_teams_are_picked_in_the_composer_and_edited_in_settings(self):
+        # The owner's teams (a lead over managers over workers) are chosen where /swarm is typed and edited in a
+        # dialog from Settings. The picked team names the composer's line, the ticks step aside for it, each radio
+        # carries its line as plain text (markup there was once drawn as literal text), and the editor gets every
+        # preset, model and role as escaped JSON in the page's one script's reach.
+        from rh import hierarchy
+        presets = {**hierarchy.defaults(), "active": "free-research"}
+        swarm = {"models": ["swe-2-max", "swe-2-flash-high"], "judge": "swe-2-max", "presets": presets,
+                 "choices": ["swe-2-max", "swe-2-flash-high"],
+                 "team_models": [["swe-2-max", "devin"], ["claude-opus-5-5", "claude"], ["gpt-6.2-astra", "codex"]]}
+        page = dashboard.render({**live_view(), "swarm": swarm}, NOW, token=TOKEN)
+        pick = re.search(r'<details class="swarm-pick">.*?</details>', page, re.S).group(0)
+        self.assertIn("Free research team", text(re.search(r"<summary.*?</summary>", pick, re.S).group(0)))
+        self.assertIn('data-team="preset"', pick)
+        radios = re.findall(r'<input type="radio" name="active" value="([^"]+)"[^>]*data-says="([^"]*)"', pick)
+        self.assertEqual([r[0] for r in radios], ["quick", "free-research", "astra-lead"])
+        for _, says in radios:
+            self.assertNotIn("&lt;", says)
+            self.assertIn(" · ", says)
+        self.assertIn('value="free-research" form="team-pick-f" checked', pick)
+        own = re.search(r'<form id="team-pick-f"[^>]*>', page).group(0)
+        self.assertIn('action="/settings/swarm-active"', own)
+        dialog = re.search(r'<dialog[^>]*id="team".*?</dialog>', page, re.S).group(0)
+        self.assertIn('action="/settings/swarm-presets"', dialog)
+        blob = json.loads(html.unescape(re.search(r'id="team-data" data-json="([^"]*)"', page).group(1)))
+        self.assertEqual([p["id"] for p in blob["presets"]["presets"]], ["free-research", "astra-lead"])
+        self.assertIn("gpt-6.2-astra", [m["id"] for m in blob["models"]])
+        self.assertEqual(page.count("<script"), 1)
+        self.assertEqual(dashboard._gpt_name("gpt-6.2-astra"), "GPT-6.2 Astra")
+        self.assertEqual(dashboard._names(["gpt-6.2-sol"]), "GPT-6.2 Sol")
+        # with the quick swarm active, the ticks are the swarm again
+        quick = dashboard.render({**live_view(), "swarm": {**swarm, "presets": hierarchy.defaults()}}, NOW, token=TOKEN)
+        self.assertIn('data-team="quick"', quick)
+        self.assertIn("judge:", text(re.search(r'<details class="swarm-pick">.*?</summary>', quick, re.S).group(0)))
+
+    def test_the_swarm_popover_hides_the_page_behind_it(self):
+        # r153 swarm-teams-phone: the popover opens inside the glass composer, whose backdrop filter keeps the
+        # popover's own blur from reaching the page, so a 96% fill let the big title show through the model list.
+        rule = dashboard.STYLE.split("\n.swarm-pop {", 1)[1].split("}", 1)[0]
+        fill = re.search(r"background:[^;]*", rule).group(0)
+        self.assertRegex(fill, r"rgb\(\d+ \d+ \d+\)$")  # the last layer is a solid colour
+        self.assertNotIn("backdrop-filter", rule)
+
+    def test_a_cut_sidebar_name_ends_on_a_word_not_a_space(self):
+        # r26 F7: the browser's ellipsis cut names after a space or comma ('Improve research-harness, ...'). The
+        # script cuts them itself, trims what the cut leaves dangling, and keeps the whole name for screen readers.
+        fit = dashboard.SCRIPT.split("function fitName(el) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".replace(CUT_END, '') + '…'", fit)
+        self.assertIn("whole.className = 'vh'", fit)
+        self.assertIn("shown.setAttribute('aria-hidden', 'true')", fit)
+        self.assertRegex(dashboard.SCRIPT, r"const CUT_END = /\[\\s,;:")
+        self.assertIn("document.addEventListener('rh:page', fitNames);", dashboard.SCRIPT)
+        self.assertIn("\n.vh {", dashboard.STYLE)
+
+    def test_the_team_editor_is_an_outline_on_a_phone(self):
+        # r155 teams-phone: the tree ran off the dialog's right edge, cards could not be scrolled past (touch-action:
+        # none), and the title wore a focus ring. On a phone the team is an indented outline, a vertical swipe
+        # scrolls, drop zones run top to bottom, a scroll's pointercancel picks nothing, and the title has no ring.
+        phone = dashboard.STYLE.split("/* On a phone the team is an indented outline", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@media (max-width: 760px)", phone)
+        self.assertIn(".tm-canvas[data-shape] .tt ul { position: relative; padding: 0 0 0 24px; }", phone)
+        self.assertIn("touch-action: pan-y", phone)
+        # with the lead picked on open, the settings follow the tree in one scroll instead of squeezing it to a sliver
+        small = dashboard.STYLE.split("@media (max-width: 760px) {\n  dialog.team", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn(".tm-main { display: block; overflow: auto; }", small)
+        self.assertIn("dialog.team :is(h2:focus, :focus:not(:focus-visible)) { outline: none; }", dashboard.STYLE)
+        self.assertIn("const OUTLINE = matchMedia('(max-width: 760px)')", dashboard.SCRIPT)
+        self.assertIn("p.shape === 'vertical' && !OUTLINE.matches ? (x - rect.left)", dashboard.SCRIPT)
+        drop = dashboard.SCRIPT.split("function drop(e) {", 1)[1].split("\n}", 1)[0]
+        self.assertLess(drop.index("if (e.type === 'pointercancel')"), drop.index("// a click: pick the agent"))
+
+    def test_the_team_dialog_is_as_tall_as_its_team(self):
+        # r28 F2: the dialog was fixed at 800px, so a three-layer team left about 190px of empty glass under the
+        # tree, 300px under the inspector and 500px under the team list. It is as tall as what it holds now, up to
+        # the same cap, and scrolls inside only past that; a phone keeps its full-height sheet.
+        rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
+        box = rule("dialog.team")
+        self.assertNotRegex(box, r"(?<![\w-])height: min\(800px")
+        self.assertIn("max-height: min(800px, calc(100dvh - 48px))", box)
+        phone = dashboard.STYLE.split("@media (max-width: 760px) {\n  dialog.team", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("{ height: calc(100dvh - 24px); }", phone.split("\n", 1)[0])
+
+    def test_a_tree_card_is_two_lines_and_never_cuts_its_model(self):
+        # r28 F1/F3: a 145px card cut 'Claude Opus 5…' (the version is what tells two models apart), and lead and
+        # manager cards carried two chips ('Max', 'Not in policy') under the name, so cards in one tree were 80 and
+        # 58px tall. A card is two lines now: role and effort ('Lead · Max'), then the short model name as Settings
+        # writes it ('Opus 5.5'), wrapping to a second line before it is ever cut, with a 12px lock right after a
+        # model the policy does not allow; the words live in the card's label and the inspector.
+        rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
+        card = dashboard.SCRIPT.split("function card(p, n, depth) {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("tn-tags", card)
+        self.assertNotIn("tn-tag", card)
+        self.assertIn("const short = m.name.replace(/^Claude /, '')", card)
+        self.assertIn("'tn-lock'", card)
+        self.assertIn("[role.name, effort, count].filter(Boolean).join(' · ')", card)
+        name = rule(".tn-m")
+        for want in ("white-space: normal", "-webkit-line-clamp: 2"):
+            self.assertIn(want, name)
+        self.assertNotIn("nowrap", name)
+        self.assertIn("min-height: 58px", rule(".tn"))
+        lock = rule(".tn-lock")
+        for want in ("width: 12px", "height: 12px"):
+            self.assertIn(want, lock)
+        self.assertNotRegex(dashboard.STYLE, r"\.tn-tags? \{")
+
+    def test_the_team_dialog_is_the_apps_own_glass(self):
+        # r27 F3/F7/F8/F11/F14/F2: the teams dialog was a grey stock panel with a white 'In use' pill, amber 'Not in
+        # policy' chips (amber means 'needs you'), a count that included the lead's plan, the same subtitle on every
+        # team, and a help paragraph where an agent's settings belong.
+        from rh import hierarchy
+        rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
+        glass = dashboard.STYLE.split("/* Neutral glass lets the artwork supply its colour. */", 1)[1].split("}", 1)[0]
+        self.assertIn("dialog.team", glass)
+        self.assertNotIn("background", rule("dialog.team"))
+        self.assertNotIn("background", rule(".tm-use"))
+        lock = rule(".tn-lock")
+        self.assertNotIn("amber", lock)
+        self.assertNotIn("amber", rule(".tm-mchip.off"))
+        self.assertNotIn("dashed", rule(".tm-new"))
+        self.assertNotIn("'tn-tag warn'", dashboard.SCRIPT)
+        self.assertIn("agents: workers + judges", dashboard.SCRIPT)
+        self.assertIn("if (p && !(T.sel && find(p.tree, T.sel))) T.sel = p.tree._k;", dashboard.SCRIPT)
+        free, astra = hierarchy.defaults()["presets"]
+        self.assertEqual(dashboard._team_size(astra), 7)  # lead, two managers, four workers; the plan is the lead's
+        self.assertEqual(dashboard._team_sub(free), "SWE-2 Max · 3 layers")
+        self.assertEqual(dashboard._team_sub(astra), "GPT-6.2 Astra · 3 layers")
+        self.assertEqual(dashboard._team_sub({**free, "shape": "horizontal"}), "SWE-2 Max · side by side")
 
     def test_the_swarm_options_form_one_grouped_list(self):
         rule0 = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
@@ -989,8 +1238,8 @@ class ListsTest(unittest.TestCase):
         # both controls are the same 60% column, so their left edges line up
         self.assertIn("width: 60%", rule0(".swarm-sel"))
         self.assertIn("width: 60%", rule0('.swarm-judge input[type="text"]'))
-        # the composer's popover keeps its own order and box: its ticks, then the Judge row in .swarm-opts in-pop
-        pop = re.search(r'<div class="swarm-pop">(.*?)</div></details>', page, re.S).group(1)
+        # the composer's popover keeps its own order: its ticks, then the Judge row in .swarm-opts in-pop
+        pop = re.search(r'<div class="swarm-pop"[^>]*>(.*?)</div></details>', page, re.S).group(1)
         self.assertLess(pop.index('class="swarm-models"'), pop.index('class="swarm-opts in-pop"'))
         self.assertIn('name="judge"', pop)
         self.assertNotIn('name="check"', pop)
@@ -1051,6 +1300,26 @@ class ListsTest(unittest.TestCase):
         page = dashboard.render(live_view(), NOW, token=TOKEN)
         sheet = re.search(r'<dialog class="settings".*?</dialog>', page, re.S).group(0)
         self.assertRegex(sheet, r'</header><div class="settings-body"><form action="/appearance".*</footer></div></dialog>$')
+
+    def test_colour_swatches_take_their_own_line_under_the_legend(self):
+        # 'Colour' floated its legend left so the tint dots shared the label's row, while 'Background' stacked its
+        # label over the wallpaper grid. The swatches now take their own line under the legend, starting at the same
+        # left edge and under the same gap: neither legend carries a rule of its own.
+        rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
+        self.assertIn("padding: 0", rule(".settings fieldset"))  # legend and choices share the fieldset's edge
+        # each choices box is a block-level container on its own line: a grid for the wallpapers, a flex row for
+        # the tints
+        self.assertIn("display: grid", rule(".background-choices"))
+        choices = rule(".tint-choices")
+        self.assertIn("display: flex", choices)
+        self.assertIn("gap: 10px", choices)
+        # and neither legend is special-cased, so both take the shared .settings legend gap below the label
+        for sel, _ in re.findall(r"([^{}]+)\{([^{}]*)\}", dashboard.STYLE):
+            if "legend" in sel:
+                self.assertNotIn("tint-choices", sel)
+                self.assertNotIn("background-choices", sel)
+        legend = dashboard.STYLE.split("\n.settings legend {")[-1].split("}", 1)[0]
+        self.assertIn("margin-bottom: 12px", legend)
 
     def test_an_agent_pages_status_reads_on_its_model_line(self):
         # An agent page whose Done/checks/time floats at the column's right edge, outside the answer's measure,
@@ -1209,6 +1478,43 @@ class ListsTest(unittest.TestCase):
         self.assertIn('class="page ibx" data-view="list"', page)
         self.assertIn('class="page ibx" data-view="item"', inbox(live_view(), live_view()["inbox"][0]["id"]))
 
+    def test_the_inbox_who_line_wraps_like_the_status_line_so_no_line_starts_or_ends_with_a_dot(self):
+        # On a 390px phone the meta line wrapped after a separator and left a dangling "·" at line 1's end. It
+        # now wraps as the job's status line does: each part wears the dot that leads it inside one nowrap
+        # span, the parts are joined only by a break chance, and the .sl class hangs those dots in the same
+        # clipped 16px band.
+        view = {**live_view(), "meta": {"live-job": {"kind": "local-shell"}}}
+        detail = re.search(r'data-region="ib-detail".*?</section>', inbox(view, 7), re.S).group(0)
+        who = re.search(r'<p class="q-who sl"[^>]*>(.*?)</p>', detail, re.S).group(1)
+        parts = who.split("<wbr>")
+        self.assertEqual([re.sub(r"</?span[^>]*>", "", part) for part in parts],
+                         ["live-job", "·" + dashboard.HERE,
+                          "·asked at " + dashboard._clock(NOW - 31, NOW) + ", waiting 31 s"])
+        # no separator is a child of the line itself: each opens the nowrap span of the segment it leads
+        self.assertEqual(who.count('class="sep"'),
+                         len(re.findall(r'<span class="nowrap"><span class="sep">', who)))
+        self.assertRegex(parts[0], r'^<span class="nowrap"><span class="mono">live-job</span></span>$')
+        for part in parts[1:]:
+            self.assertRegex(part, r'^<span class="nowrap"><span class="sep">·</span>.*</span>$')
+        self.assertIn(".q-who.sl .nowrap { white-space: nowrap", dashboard.STYLE)
+        rule = dashboard.STYLE.split("\n.q-who.sl {", 1)[1].split("}", 1)[0]
+        for decl in ("display: block", "max-width: none", "margin-left: -16px", "text-indent: 16px",
+                     "clip-path: inset(0 0 0 16px)"):
+            self.assertIn(decl, rule)
+        sep = dashboard.STYLE.split("\n.q-who.sl .sep {", 1)[1].split("}", 1)[0]
+        for decl in ("width: 16px", "margin: 0", "text-indent: 0"):
+            self.assertIn(decl, sep)
+        self.assertIn(".q-who > .mono, .q-who .nowrap > .mono { color: var(--text); font-size: 13px; }",
+                      dashboard.STYLE)
+        # the failed-job pane's quiet line is left alone: its separators and the last id stay direct
+        # children, so the desktop rule that leaves the id to the selected row beside it still matches
+        lead = {**live_view(), "inbox": [], "live": [], "not_started": [], "stops": []}
+        pane_html = re.search(r'data-region="ib-detail".*?</section>', inbox(lead), re.S).group(0)
+        sub = re.search(r'<p class="q-who q-sub"[^>]*>(.*?)</p>', pane_html, re.S).group(1)
+        self.assertTrue(sub.endswith('<span class="sep">·</span><span class="mono">broke-job</span>'), sub)
+        self.assertIn(".q-who.q-sub > .mono:last-child, .q-who.q-sub > .sep:nth-last-child(2)",
+                      dashboard.STYLE)
+
     def test_a_failed_jobs_title_folds_a_long_brief(self):
         # The detail title is the job's brief: one its name in the lists cannot say whole folds to three
         # lines with a Show all, the fold the job's own page gives the ask; one it can say keeps the bare
@@ -1362,6 +1668,31 @@ class ListsTest(unittest.TestCase):
         # without a recorded check the headline stays
         self.assertNotIn('class="ib-why ib-exit"', inbox({**view, "fails": {}}))
 
+    def test_the_inbox_stop_card_shows_its_tail_without_counting_it(self):
+        # r26: the pane's 'Where it stopped' shows the kept tail whole, so '· N lines' counted what was already in
+        # view; the card heads with its name alone.
+        view = {**live_view(), "inbox": [], "live": [], "not_started": [], "stops": []}  # a failed job leads
+        view["tails"] = {"broke-job": "counting\nls: drafts/: No such file or directory"}
+        detail = re.search(r'data-region="ib-detail".*?</section>', inbox(view), re.S).group(0)
+        card = re.search(r'<section class="out">.*?</section>', detail, re.S).group(0)
+        self.assertIn("Where it stopped", card)
+        self.assertIn("ls: drafts/: No such file or directory", card)
+        self.assertNotIn('class="lines', card)
+
+    def test_the_inbox_stop_card_trims_blank_edges_and_bold_marks(self):
+        # The kept tail is the agent's own markdown: a leading blank line pushed the card's first text a line
+        # lower than the same card on a failed job's page, and '**Checking ...**' kept its markers. Paired '**'
+        # come off; a lone one stays, since logs can hold code.
+        view = {**live_view(), "inbox": [], "live": [], "not_started": [], "stops": []}  # a failed job leads
+        view["tails"] = {"broke-job": "\n**Checking shared fieldset CSS**\nx = a ** b\ny = a ** b ** c\n\n"}
+        detail = re.search(r'data-region="ib-detail".*?</section>', inbox(view), re.S).group(0)
+        card = re.search(r'<section class="out">.*?</section>', detail, re.S).group(0)
+        pre = re.search(r'<pre class="log ended err" tabindex="0">(.*?)</pre>', card, re.S).group(1)
+        lines = re.findall(r'<span class="ln[^"]*">(.*?)</span>', pre)
+        # a spaced ** is Python's power operator, not bold: a chain of two must not lose both
+        self.assertEqual(lines, ["Checking shared fieldset CSS", "x = a ** b", "y = a ** b ** c"])
+        self.assertFalse(lines[0].startswith("**"))
+
     def test_a_running_job_says_how_far_along_its_log_says_it_is(self):
         self.assertEqual(dashboard._progress("start\nstep 357: window 357 of 2400\n"), (357, 2400))
         self.assertIsNone(dashboard._progress("1 of 1 done"))
@@ -1438,6 +1769,99 @@ class ListsTest(unittest.TestCase):
         self.assertRegex(parts[0], r'^<span class="nowrap">[^<]*</span>$')
         for part in parts[1:]:
             self.assertRegex(part, r'^<span class="nowrap"><span class="sep">·</span>.*</span>$')
+
+    def test_a_job_past_its_limit_says_when_it_last_wrote_output(self):
+        # Past its limit, the question is whether it still works or hangs (chat-on-steroids' "why is it stuck"):
+        # while the output is fresh the line says when it last changed, right after the limit, and keeps ticking
+        # on the live page. Once it has been quiet a while the log card says it instead, under the last line.
+        view = opened(live_view(), "live-job", kind="local-shell", state="stalled")
+        view["open"]["job"]["spec"]["timeout_min"] = 120
+        view["open"]["job"]["started"] = NOW - 3 * 3600
+        view["open"]["log"] = "still indexing"
+        view["open"]["log_at"] = NOW - 120
+        status = lambda page: re.search(r'<span class="job-result-status sl">(.*?)</span></span>(?:</p>|<progress)',  # noqa: E731
+                                        page, re.S).group(1)
+        parts = status(dashboard.render(view, NOW, token=TOKEN)).split("<wbr>")
+        self.assertEqual([re.sub(r"</?span[^>]*>", "", part) for part in parts],
+                         ["Past its 2 h limit", "·last output 2 min ago"])
+        self.assertIn('data-pre="last output "', parts[1])
+        self.assertIn(f'data-t="{NOW - 120}"', parts[1])
+        # a running job within its limit is not asked that: its line stays as it was
+        view["open"]["job"]["state"] = "running"
+        self.assertNotIn("last output", dashboard.render(view, NOW, token=TOKEN))
+
+    def test_a_quiet_job_past_its_limit_looks_stopped_and_its_log_fills_the_page(self):
+        # critic r25 F1: a one-line live log left ~640px of nothing under it; the live log card fills the page
+        # whatever it holds. F3: past its limit and quiet for over 5 min, the ring dims to half, and the status
+        # line reads at the running size so 'last output' is as loud as the limit.
+        rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
+        self.assertIn(".worked pre.log[data-follow] { min-height: max(240px, calc(100dvh - 310px)); "
+                      "max-height: max(240px, calc(100dvh - 310px));", dashboard.STYLE)
+        self.assertIn("@media (max-width: 600px) { .worked pre.log[data-follow] { min-height: max(240px, calc(100dvh - 300px)); "
+                      "max-height: max(240px, calc(100dvh - 300px)); } }", dashboard.STYLE)
+        self.assertIn("font-size: 15px", rule(':is(.jd[data-state="running"], .jd[data-state="stalled"]) .job-result-status'))
+        self.assertIn("opacity: .5", rule(".job-result .st.quiet"))
+        view = opened(live_view(), "live-job", kind="local-shell", state="stalled")
+        view["open"]["job"]["spec"]["timeout_min"] = 120
+        view["open"]["log"] = "still indexing"
+        ring = lambda page: re.search(r'<p class="job-result[^"]*"[^>]*>.*?(<svg class="st[^"]*")', page, re.S).group(1)  # noqa: E731
+        view["open"]["log_at"] = NOW - 301
+        self.assertIn(" quiet", ring(dashboard.render(view, NOW, token=TOKEN)))
+        view["open"]["log_at"] = NOW - 299
+        self.assertNotIn(" quiet", ring(dashboard.render(view, NOW, token=TOKEN)))
+
+    def test_a_stalled_jobs_quiet_log_says_its_output_stopped(self):
+        # critic r26: one line of log in a page-tall frame read as broken. Once output has been quiet over 5 min,
+        # the card says so under its last line ('no output since HH:MM · 3 h', ticking on the same j:quiet key the
+        # status line used), and the status line names the limit without repeating the quiet time.
+        view = opened(live_view(), "live-job", kind="local-shell", state="stalled")
+        view["open"]["job"]["spec"]["timeout_min"] = 120
+        view["open"]["job"]["started"] = NOW - 4 * 3600
+        view["open"]["log"] = "still indexing"
+        view["open"]["log_at"] = NOW - 3 * 3600
+        page = dashboard.render(view, NOW, token=TOKEN)
+        row = re.search(r'<span class="log-quiet">(.*?)</span></pre>', page, re.S)
+        self.assertIsNotNone(row)
+        self.assertEqual(re.sub(r"</?span[^>]*>", "", row.group(1)),
+                         f"no output since {dashboard._clock(NOW - 3 * 3600, NOW)}·3 h")
+        self.assertIn('data-tk="j:quiet"', row.group(1))
+        self.assertIn('data-short="1"', row.group(1))
+        status = re.search(r'<span class="job-result-status sl">(.*?)</span></span>', page, re.S).group(1)
+        self.assertIn("Past its 2 h limit", status)
+        self.assertNotIn("last output", status)
+
+    def test_a_stalled_job_whose_output_is_fresh_adds_no_quiet_row(self):
+        # Quiet five minutes or less is not a stop: the card adds nothing, and the status line still carries
+        # 'last output', ticking.
+        self.assertIn(".log-quiet", dashboard.STYLE)
+        view = opened(live_view(), "live-job", kind="local-shell", state="stalled")
+        view["open"]["job"]["spec"]["timeout_min"] = 120
+        view["open"]["log"] = "still indexing"
+        view["open"]["log_at"] = NOW - 120
+        page = dashboard.render(view, NOW, token=TOKEN)
+        self.assertNotIn('class="log-quiet"', page)
+        status = re.search(r'<span class="job-result-status sl">(.*?)</span></span>', page, re.S).group(1)
+        self.assertIn("last output 2 min ago", status)
+
+    def test_a_running_jobs_log_adds_no_quiet_row(self):
+        # The stopped row belongs to a job past its limit: a running job's card and status line carry neither it
+        # nor 'last output', however long its output has been quiet, and live updates know the row as .log-quiet.
+        self.assertIn(".log-quiet", dashboard.STYLE)
+        self.assertIn("log-quiet", dashboard.SCRIPT)
+        view = opened(live_view(), "live-job", kind="local-shell", state="running")
+        view["open"]["log"] = "still indexing"
+        view["open"]["log_at"] = NOW - 3 * 3600
+        page = dashboard.render(view, NOW, token=TOKEN)
+        self.assertNotIn('class="log-quiet"', page)
+        self.assertNotIn("no output since", page)
+        status = re.search(r'<span class="job-result-status sl">(.*?)</span></span>', page, re.S).group(1)
+        self.assertNotIn("last output", status)
+
+    def test_the_place_beside_a_hidden_title_hides_with_it(self):
+        # critic r25 F2: the header title fades while the brief bubble shows the same words, and its '· This Mac'
+        # was left floating alone
+        self.assertIn("opacity: 0", dashboard.STYLE.split("\n.detail .jd-head.echo :is(h1, .job-worker) {", 1)[1].split("}", 1)[0])
+        self.assertIn(".detail .jd-head-in > :is(h1, .job-worker) { transition: opacity 160ms", dashboard.STYLE)
 
 
 class DashboardTest(unittest.TestCase):
@@ -1530,7 +1954,8 @@ class DashboardTest(unittest.TestCase):
     def test_text_contrast_in_both_schemes(self):
         # A text colour under 4.5:1 on a surface it is drawn on, in the dark scheme or the light one, or a light scheme
         # that leaves a token dark, must fail.
-        style = re.search(r"<style>(.*)</style>", dashboard.render(full_view(), NOW), re.S).group(1)
+        style = re.search(r"<style>(.*)</style>", dashboard.render({**full_view(), "theme": "styled"}, NOW),
+                          re.S).group(1)
         dark = dict(re.findall(r"--([a-z-]+):\s*(#[0-9a-f]{6});", style.split("}", 1)[0]))
         light_block = re.search(r"@media \(prefers-color-scheme: light\) \{\s*:root:not\(\[data-live-app\]\) \{(.*?)\}",
                                 style, re.S)
@@ -2389,7 +2814,7 @@ class DashboardTest(unittest.TestCase):
                                    ("dataset.press", " data-press="), ("[data-tank]", " data-tank"),
                                    ("dataset.creatures", " data-creatures="),
                                    ("'data-still'", " data-still"),
-                                   ("'.ibx'", 'class="page ibx"'), ("[data-job-filter]", " data-job-filter "),
+                                   ("'.ibx'", 'class="page ibx"'),
                                    ("dataset.kind", " data-kind=")):  # '.n' bumps a count only where one shows
             with self.subTest(hook=in_script):
                 self.assertIn(in_script, dashboard.SCRIPT)
@@ -2400,6 +2825,8 @@ class DashboardTest(unittest.TestCase):
         # without any test noticing) must fail, so must a guard that finds no selectors at all.
         literals = re.findall(r"'((?:[^'\\\n]|\\.)*)'", dashboard.SCRIPT)
         made = set(" ".join(re.findall(r"className = '([^']*)'", dashboard.SCRIPT)).split())
+        # and those the team editor (rh/web/team.js) builds with h(tag, {class: '...'}), whole or as a prefix
+        made |= set(" ".join(re.findall(r"class: '([^']*)'", dashboard.SCRIPT)).split())
         selected = {c for lit in literals for c in re.findall(r"(?:^|[\s>(,a-z\]])\.([a-z][a-z0-9-]*)", lit)}
         self.assertGreaterEqual(len(selected), 15)
         view = opened(live_view(), "live-job")
@@ -2407,6 +2834,9 @@ class DashboardTest(unittest.TestCase):
         view["open"]["answer"] = "Fixed it."  # a markdown answer, so .assistant-message.md renders
         view["open"]["files"] = [{"path": "changes.patch", "size": 90}]  # and a patch preview, so .peek.diff does
         view["open"]["peek"] = {"path": "changes.patch", "text": "+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n", "more": False}
+        # and stalled quiet past its limit, so the card's 'no output since' row (.log-quiet) renders
+        view["open"]["job"]["state"] = "stalled"
+        view["open"]["log_at"] = NOW - 400
         # and a swarm's judge page, so its run rows (.sw-run, .sw-a) render
         swarm = live_view()
         swarm["not_started"] = [{"id": "fix.best", "state": "waiting", "paused": False, "detail": "", "external_id": None}]
@@ -2416,10 +2846,13 @@ class DashboardTest(unittest.TestCase):
         swarm["meta"] = {**swarm.get("meta", {}),
                          "fix.w1": {**base, "updated": NOW - 230, "model": "swe-2-max", "goal": "fix", "said": "Renamed"},
                          "fix.best": {**base, "updated": NOW - 5, "model": "swe-2-max", "goal": "fix", "after": ["fix.w1"]}}
-        pages = (dashboard.render(live_view(), NOW, token=TOKEN) + dashboard.render(view, NOW, token=TOKEN)
+        # the styled theme, so the field and the background thumbnails the script draws are on the page
+        pages = (dashboard.render({**live_view(), "theme": "styled"}, NOW, token=TOKEN)
+                 + dashboard.render(view, NOW, token=TOKEN)
                  + dashboard.render({**live_view(), "new": True, "swarm": {"models": ["swe-2-max"], "judge": "swe-2-max",
                                     "choices": ["swe-2-max"]}}, NOW, token=TOKEN)  # and the composer's swarm popover
                  + inbox(live_view())
+                 + dashboard.render({**live_view(), "talk": True}, NOW, token=TOKEN)  # and Chat, whose list talk.js moves
                  + dashboard.render(opened(swarm, "fix.best", kind="local-shell", state="waiting"), NOW, token=TOKEN))
         rendered = set(" ".join(re.findall(r'class="([^"]*)"', pages)).split())
         self.assertEqual(sorted(selected - made - rendered), [])
@@ -2490,6 +2923,41 @@ class DashboardTest(unittest.TestCase):
                          pal, re.S).group(1)
         self.assertIn('class="st t-red past"', ring)
         self.assertRegex(dashboard.STYLE, r"\.st\.past \{[^}]*opacity: \.45")
+
+    def test_a_stalled_jobs_ring_steps_back_wherever_it_is_drawn(self):
+        # A job past its limit wore the running job's lively accent ring in the sidebar, the palette and the
+        # Inbox, so a stuck job read as a working one; only its own page's status line dimmed it. One rule on
+        # the late ring (svg.st[data-s="late"]) steps it back everywhere now, while a running job's ring is
+        # unchanged.
+        rules = re.findall(r'\.st(?![\w-])[^{}]*\[data-s="late"\][^{}]*\{([^}]*)\}', dashboard.STYLE)
+        stepped = [body for body in rules if "opacity: .5" in body and "animation: none" in body]
+        self.assertTrue(stepped, "no stylesheet rule steps a stalled job's ring back")
+        ring = lambda markup: re.search(r'<svg class="([^"]+)" data-s="([^"]+)"', markup).groups()  # noqa: E731
+        # one stalled job live, another waiting on you: the rule is on the ring's shape, not its tone
+        view = live_view()
+        view["live"] += [{"id": j, "state": "stalled", "paused": False,
+                          "detail": "still going", "external_id": None} for j in ("slow-job", "late-job")]
+        view["inbox"].append({"id": 9, "kind": "decision", "job": "late-job", "action": "stop it?", "detail": "",
+                              "created": NOW - 1, "resolved": None, "resolution": None})
+        page = dashboard.render(view, NOW, token=TOKEN)
+        for jid in ("slow-job", "late-job"):
+            cls, shape = ring(item(page, jid))  # the sidebar row
+            self.assertIn("st", cls.split())
+            self.assertEqual(shape, "late", jid)
+            pal = re.search(rf'data-id="{jid}"[^>]*><span class="p-ic">(.*?)</span>',
+                            re.search(r'<dialog class="pal".*?</dialog>', page, re.S).group(0), re.S).group(1)
+            cls, shape = ring(pal)  # the palette row
+            self.assertIn("st", cls.split())
+            self.assertEqual(shape, "late", jid)
+        cls, shape = ring(re.search(r'<li class="ib-li" data-key="job:late-job".*?</li>',
+                                    inbox(view, 9), re.S).group(0))  # the Inbox row
+        self.assertIn("st", cls.split())
+        self.assertEqual(shape, "late")
+        # a running job's ring is not the stepped-back one
+        cls, shape = ring(item(page, "live-job"))
+        self.assertIn("st", cls.split())
+        self.assertEqual(shape, "half")
+        self.assertNotIn('data-s="late"', item(page, "live-job"))
 
     def test_one_filled_button_per_page_and_destructive_actions_marked(self):
         # A page with no filled button or with two, or a pause or cancel styled like a safe action, must fail.
@@ -2922,7 +3390,44 @@ console.log(JSON.stringify([
         self.assertIn("top: auto", rule(".opts-body.up"))
         self.assertIn("right: 0", rule(".opts-body.right"))
         self.assertIn("overflow: auto", rule(".opts-body"))
-        self.assertIn("d.matches('.opts')) place(d);", dashboard.SCRIPT)
+        self.assertIn("d.matches('.opts, .swarm-pick')) place(d);", dashboard.SCRIPT)
+        # r27 F5: the /swarm popover ran past the window's foot, its last ticks cut mid-glyph. It is placed as Options
+        # is: capped to what shows, over the line when the room is above, measured from the composer's glass, and a
+        # phone's sheet above the composer is left to rh.css.
+        self.assertIn("$(':scope > .opts-body, :scope > .swarm-pop', d)", dashboard.SCRIPT)
+        self.assertIn("bottom: Math.max(at.bottom, glass.bottom + 2)", dashboard.SCRIPT)
+        self.assertIn("if (p.up) body.style.bottom = (inBottom - glass.top + 8) + 'px'", dashboard.SCRIPT)
+        # inside the glass composer a popover's own blur never reaches the page, so see-through let the title show
+        solid = dashboard.STYLE.split(":root[data-live-app] .composer details.opts > .opts-body {", 1)[1].split("}", 1)[0]
+        self.assertRegex(re.search(r"background:[^;]*", solid).group(0), r"rgb\(19 24 38\)$")
+        self.assertIn("if (body.matches('.swarm-pop') && matchMedia('(max-width: 600px)').matches) return;", dashboard.SCRIPT)
+        self.assertIn("bottom: calc(100% + 8px)", rule(".swarm-pop.up"))
+        self.assertIn("top: auto", rule(".swarm-pop.up"))
+
+    def test_the_swarm_popover_drops_the_tick_lists_box_and_fades_its_foot(self):
+        # The /swarm popover drew the tick list as a second box inside its own, and a popover capped to the
+        # window cut its last row mid-glyph. The ticks sit on the panel now, stripped the way Settings strips
+        # the same list, and the scroll area fades its last 24px only while more lies below — app.js's place()
+        # and scroll listener wear the class on and off.
+        rule = lambda sel: dashboard.STYLE.split("\n" + sel + " {", 1)[1].split("}", 1)[0]  # noqa: E731
+        box = rule(".swarm-pop .swarm-models")
+        for spec in ("padding: 0", "border: 0", "border-radius: 0", "background: none"):
+            self.assertIn(spec, box)
+        # the rows keep their padding, so the boxes stay on the team radios' edge: the 4px the list's own
+        # inset used to lend moves onto the list as a margin. The teams' hairline stays the one divider.
+        self.assertIn("margin-left: 4px", box)
+        self.assertIn("border-bottom: 1px solid var(--rule)", rule(".swarm-teams"))
+        # the rows fade into the panel's own fill: a mask faded the opaque panel too, and the composer showed
+        # through its foot
+        fade = rule(".swarm-pop.more::after")
+        for spec in ("position: sticky", "height: 24px", "linear-gradient(rgb(19 24 38 / 0), rgb(19 24 38))"):
+            self.assertIn(spec, fade)
+        self.assertNotIn("mask-image", rule(".swarm-pop"))
+        self.assertNotIn("\n.swarm-pop.more {", dashboard.STYLE)
+        self.assertIn("bubble.classList.toggle('more', bubble.scrollTop + bubble.clientHeight "
+                      "< bubble.scrollHeight - 2)", dashboard.SCRIPT)
+        self.assertIn("if (body.matches('.swarm-pop')) fadeLong(body);", dashboard.SCRIPT)
+        self.assertIn("t.classList.contains('swarm-pop')) fadeLong(t);", dashboard.SCRIPT)
 
     def test_test_when_done_wears_a_flask_not_a_tick(self):
         # The row's value often reads "Don't test", and everywhere else a tick means done or passed. The row
@@ -2965,6 +3470,49 @@ console.log(JSON.stringify([
             for key in pressed:
                 self.assertIn(f'data-k="{key}"', page.replace(pal, ""))
         self.assertNotIn('id="pal"', dashboard.render(live_view(), NOW))
+
+    def test_a_needs_you_row_in_the_palette_wears_the_sidebar_ring(self):
+        # A job that needs you drawn in ⌘K with its state ring instead of amber (red for a failure), or a job that
+        # needs nothing given amber, must fail.
+        view = live_view()
+        view["live"].append({"id": "running-alone", "state": "running", "paused": False, "detail": "",
+                             "external_id": None})
+        pal = re.search(r'<dialog class="pal".*?</dialog>', dashboard.render(view, NOW, token=TOKEN), re.S).group(0)
+        needs = pal.split('<p class="p-sec">Needs you</p>', 1)[1].split('<p class="p-sec">', 1)[0]
+
+        def ring(jid, src=pal):
+            row = re.search(rf'<a class="p-row(?: one)?" role="option" data-id="{jid}"[^>]*>.*?</a>', src, re.S).group(0)
+            return re.search(r'<span class="p-ic">(.*?)</span>', row, re.S).group(1)
+        self.assertIn('class="st t-amber"', ring("live-job", needs))  # running, waiting on an answer
+        self.assertIn('class="st t-red"', ring("broke-job", needs))  # a failure that needs you
+        alone = ring("running-alone")
+        self.assertIn('class="st t-accent"', alone)  # its own ring, as the sidebar draws it
+        self.assertNotIn("t-amber", alone)
+        self.assertNotIn("t-amber", ring("finished-job"))
+
+    def test_settled_items_asked_and_answered_alike_fold_into_one_row(self):
+        # critic r25 F6: four 'Push or touch git config · Job cancelled' rows, one per run of a swarm, filled the
+        # bottom third of the Inbox and only their id lines told them apart. Items with the same question and the
+        # same outcome are one row for the newest, which counts its runs; any of them picked lights that row.
+        held = lambda i, jid, ago: {"id": i, "kind": "decision", "job": jid, "action": "Push or touch git config",  # noqa: E731
+                                    "detail": "", "created": NOW - ago - 30, "resolved": NOW - ago,
+                                    "resolution": "job cancelled"}
+        view = {**live_view(), "settled": [held(11, "swarm-api.w1", 300), held(12, "swarm-api.w2", 290),
+                                           held(13, "swarm-api.best", 280), held(14, "swarm-api", 400),
+                                           {**held(15, "live-job", 200), "resolution": "yes, ship"}]}
+        page = dashboard.render({**view, "box": True}, NOW, token=TOKEN)
+        keys = re.findall(r'<li class="ib-li settled" data-key="([^"]+)"', page)
+        self.assertEqual(keys, ["settled:15", "settled:13"])  # newest first; the four alike are one row, the newest
+        row = re.search(r'data-key="settled:13".*?</li>', page, re.S).group(0)
+        self.assertIn('<span class="ib-why">Job cancelled</span>' + dashboard._SEP_HTML + '<span class="ib-n">4 runs</span>',
+                      row)
+        self.assertIn('<span class="ib-id mono">swarm-api.best</span>', row)
+        self.assertIn("/inbox/13", row)
+        self.assertNotIn("ib-n", re.search(r'data-key="settled:15".*?</li>', page, re.S).group(0))
+        # an older run of the folded four, picked by its address, lights the row that holds it
+        page = dashboard.render({**view, "box": True, "pick": 11, "picked": view["settled"][0]}, NOW, token=TOKEN)
+        self.assertEqual(re.findall(r'<li class="ib-li[^"]*" data-key="([^"]+)"[^>]*><a[^>]*aria-current', page),
+                         ["settled:13"])
 
     def test_inbox_lists_what_waits_newest_first_and_shows_one(self):
         # An ask missing from the list, the list out of order, the detail showing another item than the one picked, a
@@ -3077,7 +3625,7 @@ console.log(JSON.stringify([
     def test_accent_colours_stay_clear_of_needs_you_and_failed(self):
         # Amber means needs you and red means failed, so no accent may sit between them; a page saved with the
         # retired orange accent opens in the default blue.
-        page = dashboard.render({**live_view(), "tint": "ember"}, NOW, token=TOKEN)
+        page = dashboard.render({**live_view(), "tint": "ember", "theme": "styled"}, NOW, token=TOKEN)
         self.assertIn('data-tint="cobalt"', page)
         self.assertEqual(re.findall(r'<span class="tint-dot" data-tint="(\w+)">', page),
                          ["cobalt", "ice", "paper", "mono"])
@@ -3090,6 +3638,70 @@ console.log(JSON.stringify([
         for gone in ("violet", "teal", "#6d3df2", "#0f9f8f"):
             self.assertNotIn(gone, bg)
         self.assertIn('data-tint="cobalt"', dashboard.render({**live_view(), "tint": "violet"}, NOW, token=TOKEN))
+
+    def test_the_plain_theme_is_the_default_and_styled_brings_back_the_field(self):
+        # Plain wearing rh.css, the field, bg.js or the web fonts, styled losing any of them, an unknown theme that is
+        # not plain, or a plain.css that grows images, gradients, blur or motion, must fail.
+        plain = dashboard.render(live_view(), NOW, token=TOKEN)
+        self.assertIn(f"<style>{dashboard.PLAIN}</style>", plain)
+        self.assertNotIn(dashboard.STYLE[:200], plain)
+        for gone in ('class="bg-field"', 'class="lg-defs"', '/bg.js', '/fonts/', 'data-appearance', 'background-preview'):
+            self.assertNotIn(gone, plain)
+        self.assertIn('<script src="/app.js" defer></script>', plain)
+        self.assertIn('<option value="plain" selected>Plain</option>', plain)
+        # posted by the script (a browser's own form post is refused: no-referrer sends Origin: null), and the page
+        # that comes back carries another build, so apply() reloads it whole in the new theme
+        self.assertIn('<form action="/appearance" method="post" class="theme-form" data-act data-label="Theme">', plain)
+        self.assertIn("build !== document.body.dataset.build) { location.reload()", dashboard.SCRIPT)
+        styled = dashboard.render({**live_view(), "theme": "styled"}, NOW, token=TOKEN)
+        self.assertIn(dashboard.STYLE, styled)
+        self.assertNotIn(dashboard.PLAIN, styled)
+        for kept in ('<canvas class="bg-field" aria-hidden="true"></canvas>', '<filter id="lg-lens"', '/fonts/',
+                     '<script src="/bg.js" defer></script>\n<script src="/app.js" defer></script>', 'data-appearance',
+                     '<option value="styled" selected>Styled</option>'):
+            self.assertIn(kept, styled)
+        self.assertIn(f"<style>{dashboard.PLAIN}</style>", dashboard.render({**live_view(), "theme": "fancy"}, NOW, token=TOKEN))
+        self.assertIn(f"<style>{dashboard.PLAIN}</style>", dashboard.render(full_view(), NOW))  # the snapshot too
+        self.assertIn(f"<style>{dashboard.STYLE}</style>", dashboard.render({**full_view(), "theme": "styled"}, NOW))
+        for word in ("url(", "gradient", "blur", "animation", "@keyframes", "@font-face", "transition", "backdrop"):
+            self.assertNotIn(word, dashboard.PLAIN)
+        self.assertNotEqual(re.search(r'data-build="([^"]+)"', plain).group(1),
+                            re.search(r'data-build="([^"]+)"', styled).group(1))
+        self.assertLessEqual(dashboard.PLAIN.count("\n"), 200)
+        self.assertNotIn("window.RHBackground = ", dashboard.SCRIPT)  # bg.js rides only with the styled page
+
+    def test_the_plain_theme_keeps_the_qa_fixes(self):
+        # Each line is a defect two browser passes found in the plain theme; losing any one of them brings it back.
+        css = dashboard.PLAIN
+        self.assertIn(".st .k { stroke: Canvas; }", css)  # Done and Failed keep their tick and cross
+        self.assertIn(".sr, .vh {", css)  # the Inbox's hidden group name stays hidden
+        # the mode hides worker options in the job composer only, never in Chat's "Make this a job" route list
+        for sheet in (css, dashboard.STYLE):
+            self.assertNotRegex(sheet, r'html\[data-mode="\w+"\] select\[name="kind"\]')
+            self.assertIn('html[data-mode="coding"] form.compose select[name="kind"] option[value="gpt-chat"]', sheet)
+        # and a group whose only rows the mode hides goes too, heading and all
+        self.assertIn('html[data-mode="coding"] .jobs .group:not(:has(.row:not([data-where="chat"])))', css)
+        # the current job, inbox item and conversation draw their ring inside, where an overflow box cannot clip it
+        for current in (".lane .row[aria-current] a.item", "a.ib[aria-current]", ".talk-convs [aria-current=\"true\"]"):
+            self.assertRegex(css, re.escape(current) + r" \{ outline: 2px solid currentColor; outline-offset: -2px; \}")
+        self.assertRegex(css, r"\.jd-side \{[^}]*border-left: 1px solid;")
+        self.assertRegex(css, r"\.jd-head-in \{ display: flex;")  # the title and its worker in one row
+        self.assertRegex(css, r"li\.chk, \.timeline \.row \{ display: flex; align-items: baseline; gap: 8px; \}")
+        self.assertIn(".swarm-sel .ic", css)  # no stray chevron after the native Judge select
+        self.assertRegex(css, r"\.nav a \{[^}]*color: CanvasText; text-decoration: none;")  # no raw blue links
+        self.assertIn(".lane .item .time { flex: none; font-size: 11px; color: inherit;", css)  # readable in dark mode
+        self.assertRegex(css, r":is\(a\.btn, summary\.btn, a\.new-job\) \{[^}]*height: 21\.5px;")  # a native button's height
+        # Today: the repository's name heads the page, over the seats, over the composer
+        self.assertIn(".sea-page .compose-intro { grid-row: 1;", css)
+        self.assertIn(".sea-page form.compose { grid-row: 3;", css)
+        # the dialogs close with the word, as v0.1's did; the styled theme keeps its cross
+        page = dashboard.render(live_view(), NOW, token=TOKEN)
+        self.assertIn('<span class="x-g" aria-hidden="true">×</span><span class="x-w" aria-hidden="true">Close</span>', page)
+        self.assertIn(".x-g { display: none; }", css)
+        self.assertIn(".x-w { display: none; }", dashboard.STYLE)
+        # a theme applied in Settings reloads the page it was applied on, not Today
+        app = (dashboard._WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn("if (ok && form.matches('.theme-form')) { location.reload(); return; }", app)
 
     def test_the_palette_has_a_way_out_without_a_keyboard(self):
         # On a phone there is no esc key: a Cancel button closes the palette, and the script wires it.
@@ -3138,7 +3750,7 @@ console.log(JSON.stringify([
         done = opened(live_view(), "finished-job", kind="local-shell", log=None)
         done["open"]["log"] = log
         body = pane(dashboard.render(done, NOW, token=TOKEN))
-        self.assertEqual(re.findall(r'data-region="(j-output|j-last)"', body), ["j-last", "j-output"])
+        self.assertEqual(re.findall(r'data-region="(j-output|j-last)"', body), ["j-last"])  # r27 F13: the rest folds in
         card = re.search(r'data-region="j-last".*?</section>', body, re.S).group(0)
         self.assertIn("Last output", card)
         # r18 F8: the title says 'last'. r22 F7: '12 of 30' and the fold's '30 lines' named one total twice; the card
@@ -3157,19 +3769,17 @@ console.log(JSON.stringify([
         self.assertNotIn("last 12", card)
         self.assertIn("line 30", card)
         self.assertNotIn("line 18\n", card)
-        fold = re.search(r'<summary class="worked-summary">.*?</summary>', body, re.S).group(0)
-        self.assertIn('<span class="worked-output">All output</span>', fold)
-        self.assertNotIn('class="lines', fold)
-        done["open"]["log_cut"] = True  # only the tail was kept: the fold says so, and never calls it all
+        self.assertIn('<span class="om-show">Show all</span>', card)
+        done["open"]["log_cut"] = True  # only the tail was kept: the foot says so, and never calls it all
         cut = pane(dashboard.render(done, NOW, token=TOKEN))
-        self.assertIn('<span class="worked-output">Output</span><span class="lines mono">last 30 lines</span>', cut)
+        self.assertIn('<span class="om-show">Show last 30 lines</span>', cut)
         # r19 F4: '12 of 30' named the kept tail as the whole. With no total known the card counts what it shows;
         # with the log's real length the card names it once, and the fold says how much of it it holds
         self.assertIn('<span class="lines mono">12 lines</span>', cut)
         done["open"]["log_total"] = 2412
         cut = pane(dashboard.render(done, NOW, token=TOKEN))
         self.assertIn('<span class="lines mono">2,412 lines</span>', cut)
-        self.assertIn('<span class="worked-output">Output</span><span class="lines mono">last 30 lines</span>', cut)
+        self.assertIn('<span class="om-show">Show last 30 lines</span>', cut)
         self.assertEqual(cut.count("2,412"), 1)
         del done["open"]["log_total"]
         done["open"]["log_cut"] = False
@@ -3183,6 +3793,41 @@ console.log(JSON.stringify([
         self.assertNotIn('data-region="j-last"', body)
         self.assertIn('data-region="j-output"', body)
 
+    def test_the_last_output_card_unfolds_the_rest_from_its_own_foot(self):
+        # r27 F13: a 'Last output · 2,400 lines' card sat over a separate 'Output · last 200 lines' row, two output
+        # labels with two counts. The card holds the rest itself: a hairline foot with a right-hand 'Show all' (or
+        # 'Show last N lines' for a kept tail) that swaps its last lines for the whole, as the diff card's foot does.
+        log = "\n".join(f"line {n}" for n in range(1, 31))
+        done = opened(live_view(), "finished-job", kind="local-shell", log=None)
+        done["open"]["log"] = log
+        body = pane(dashboard.render(done, NOW, token=TOKEN))
+        self.assertNotIn('data-region="j-output"', body)
+        card = re.search(r'data-region="j-last".*?</section>', body, re.S).group(0)
+        foot = re.search(r'<details class="out-more"><summary>(.*?)</summary>(.*?)</details>', card, re.S)
+        self.assertIsNotNone(foot, "the card has no foot that unfolds the rest")
+        self.assertIn('<span class="om-show">Show all</span>', foot.group(1))
+        self.assertIn("line 1</span>", foot.group(2))  # the whole kept log, in the card's own line markup
+        self.assertEqual(card.count('class="lines'), 1)  # one count: the head's
+        done["open"].update(log_cut=True, log_total=2412)
+        card = re.search(r'data-region="j-last".*?</section>', pane(dashboard.render(done, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn('<span class="om-show">Show last 30 lines</span>', card)
+        self.assertEqual(card.count("2,412"), 1)
+        done["open"].update(log_cut=False, log_total=None, log="one\ntwo")  # all of it in view: no foot
+        self.assertNotIn("out-more", pane(dashboard.render(done, NOW, token=TOKEN)))
+        broke = opened(live_view(), "broke-job", kind="local-shell")  # a failed job's card folds the same way
+        broke["open"].update(log=log, receipt={"route": "local-shell", "checks": [{"cmd": "sh run.sh", "exit": 2}],
+                                               "ended": NOW - 10, "detail": "command exited 2"})
+        body = pane(dashboard.render(broke, NOW, token=TOKEN))
+        self.assertNotIn('data-region="j-output"', body)
+        self.assertIn('<details class="out-more">', re.search(r'data-region="j-error".*?</section>', body, re.S).group(0))
+        # open, the whole replaces the last lines and the foot stays under it; the foot is a 36px hairline row,
+        # its 12px label on the right
+        self.assertRegex(dashboard.STYLE, r'\.out:has\(> details\.out-more\[open\]\) > pre\.log \{ display: none; \}')
+        rule = dashboard.STYLE.split("\ndetails.out-more > summary {", 1)[1].split("}", 1)[0]
+        for want in ("height: 36px", "justify-content: flex-end", "border-top: 1px solid var(--rule)", "font-size: 12px"):
+            self.assertIn(want, rule)
+        self.assertIn("flex-direction: column-reverse", dashboard.STYLE.split("\ndetails.out-more[open] {", 1)[1].split("}", 1)[0])
+
     def test_finished_pages_keep_output_collapsible_and_the_reply_in_the_dock(self):
         # Output stays folded in Worked and the real Run again form lives after the session scroll area.
         log = "\n".join(f"line {n}" for n in range(1, 31))
@@ -3191,7 +3836,7 @@ console.log(JSON.stringify([
                             peek={"path": "notes.md", "text": "# Notes", "more": False})
         page = pane(dashboard.render(done, NOW, token=TOKEN))
         body = page.split('<div class="jd-scroll">', 1)[1].split('</div></div>', 1)[0]
-        self.assertIn('data-region="j-output"', body)
+        self.assertIn('<details class="out-more">', body)  # the output folds, in the card's foot
         # r21 F8: the file row and the Output row below it open the same way, so they say the same verb, 'Show ›'
         self.assertIn('<details class="file-preview"><summary>Show</summary>', body)
         self.assertNotIn("<summary>Preview</summary>", page)
@@ -3205,7 +3850,7 @@ console.log(JSON.stringify([
         page = pane(dashboard.render(broke, NOW, token=TOKEN))
         body = page.split('<div class="jd-scroll">', 1)[1].split('</div></div>', 1)[0]
         order = re.findall(r'data-region="(j-output|j-error)"', body)
-        self.assertEqual(order, ["j-error", "j-output"])
+        self.assertEqual(order, ["j-error"])  # its whole output folds into the card's foot
         self.assertIn('data-region="j-reply"', page.split('<div class="jd-dock">', 1)[1])
         error = re.search(r'data-region="j-error".*?</section>', body, re.S).group(0)
         self.assertIn('<span class="lines mono">30 lines</span>', error)  # the exit code leads the page, not this card
@@ -3258,6 +3903,27 @@ console.log(JSON.stringify([
         self.assertEqual(body.count("ls: docs/: No such file or directory"), 1)
         self.assertNotIn(".jd-compose { flex: none", dashboard.STYLE)
 
+    def test_a_log_card_counts_only_the_lines_kept_out_of_view(self):
+        # critic r26: 'Where it stopped · 2 lines' over the two lines it shows counts nothing hidden. The count
+        # stays only for a log longer than the card's tail, or a kept tail cut from a longer log.
+        broke = opened(live_view(), "broke-job", kind="local-shell")
+        broke["open"]["log"] = "one\ntwo"
+        error = re.search(r'data-region="j-error".*?</section>',
+                          pane(dashboard.render(broke, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn("Where it stopped", error)
+        self.assertIn("two", error)
+        self.assertNotIn('class="lines', error)
+        broke["open"]["log"] = "\n".join(f"line {n}" for n in range(1, 31))
+        error = re.search(r'data-region="j-error".*?</section>',
+                          pane(dashboard.render(broke, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn('<span class="lines mono">30 lines</span>', error)  # the count is real: only the tail shows
+        self.assertIn("line 30", error)
+        self.assertNotIn("line 18\n", error)
+        broke["open"].update(log="one\ntwo", log_cut=True)  # a kept tail: what shows is a part, so it counts itself
+        error = re.search(r'data-region="j-error".*?</section>',
+                          pane(dashboard.render(broke, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn('<span class="lines mono">2 lines</span>', error)
+
     def test_a_stopped_log_wraps_each_line_as_its_own_hanging_block(self):
         # Each tail line is its own block so a wrapped line indents under the line's start, not the card's edge;
         # a newline-joined tail, a line rendered outside its span, or a < reaching the page raw, must fail.
@@ -3303,7 +3969,8 @@ console.log(JSON.stringify([
         self.assertIn('<aside class="side"', sidebar)
         self.assertNotIn('class="jobs lane"', detail)
         lane = sidebar.split('<section class="jobs lane"', 1)[1]
-        self.assertIn('aria-label="Filter jobs by worker"', lane)
+        for gone in ("data-job-filter", "lane-head", "All workers"):  # the lane opens on its groups, no filter
+            self.assertNotIn(gone, lane)
         ahead = lane[lane.index('<div class="list">'):lane.index('<section class="s-g-needs group"')]
         self.assertNotIn("<section", ahead.replace('<p class="empty no-jobs"', ""))
         self.assertNotIn("<canvas", lane)
@@ -3362,8 +4029,8 @@ console.log(JSON.stringify([
         self.assertIn("function echoTitle()", dashboard.SCRIPT)
         self.assertIn("document.addEventListener('rh:page', echoTitle);", dashboard.SCRIPT)
         self.assertIn("new IntersectionObserver(", dashboard.SCRIPT.split("function echoTitle()", 1)[1])
-        self.assertIn(".detail .jd-head.echo h1 { opacity: 0; }", dashboard.STYLE)
-        self.assertIn(".detail .jd-head-in > h1 { transition: opacity 160ms cubic-bezier(0.16, 1, 0.3, 1); }",
+        self.assertIn(".detail .jd-head.echo :is(h1, .job-worker) { opacity: 0; }", dashboard.STYLE)
+        self.assertIn(".detail .jd-head-in > :is(h1, .job-worker) { transition: opacity 160ms cubic-bezier(0.16, 1, 0.3, 1); }",
                       dashboard.STYLE)
 
     def test_an_inbox_rows_run_id_reads_as_an_identifier(self):
@@ -3442,6 +4109,37 @@ console.log(JSON.stringify([
                          ["gpt-chat", "local-agent", "codex-cloud", "local-shell"])
         self.assertRegex(chooser, r'value="gpt-chat"><svg[^>]*>.*?</svg>GPT Pro</option>')
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_devin_effort_and_speed_resolve_the_same_model_or_pair(self):
+        js = dashboard.SCRIPT
+        words = next(line for line in js.splitlines() if line.startswith("const EFFORT_WORDS"))
+        resolver = js[js.index("function devinEffortOptions("):js.index("function effortState(")]
+        case = """
+          const variant = (id, effort, fast = false, edition = 'swe') => ({id, effort, fast, edition});
+          const variants = [variant('swe-high', 'high'), variant('swe-max', 'max'),
+            variant('swe-high-fast', 'high', true), variant('swe-high-1m', 'high', false, 'swe-1m')];
+          const fusion = [
+            {...variant('pair-medium', 'medium'), pair: 'opus/swe-high'},
+            {...variant('pair-high', 'high'), pair: 'opus/swe-high'},
+            {...variant('different-sidekick', 'max'), pair: 'opus/swe-max'},
+            {...variant('pair-high-fast', 'high', true), pair: 'opus/swe-high'}];
+          const catalog = {families: [{variants}], fusion};
+          const ids = new Set(['swe-high','swe-max','swe-high-1m','pair-medium','pair-high',
+            'different-sidekick','pair-high-fast']);
+          console.log(JSON.stringify(['swe-high','swe-high-1m','pair-medium','pair-high'].map(id => {
+            const result = devinEffortOptions(catalog, id, ids);
+            return [result.levels, result.models, result.fastModel];
+          })));
+        """
+        result = subprocess.run(["node", "-e", words + "\n" + resolver + case],
+                                capture_output=True, text=True, timeout=10, check=True)
+        self.assertEqual(json.loads(result.stdout), [
+            [["high", "max"], {"high": "swe-high", "max": "swe-max"}, ""],
+            [["high"], {"high": "swe-high-1m"}, ""],
+            [["medium", "high"], {"medium": "pair-medium", "high": "pair-high"}, ""],
+            [["medium", "high"], {"medium": "pair-medium", "high": "pair-high"}, "pair-high-fast"],
+        ])
+
     def test_model_and_effort_menus_carry_their_own_choices(self):
         # A model menu holding effort levels, a model without the levels its CLI knows and the policy allows, or an
         # effort menu that does not start on the highest allowed level, must fail.
@@ -3460,6 +4158,21 @@ console.log(JSON.stringify([
         self.assertIn('<option value="max" selected>Max</option>', effort)
         self.assertIn('<span class="ef-name">Max</span>', form)
 
+    def test_the_inbox_asks_a_gpt_pro_chat_once(self):
+        # The Inbox heads the item with its ask; a card that repeats it as a heading of its own must fail, and the job
+        # page, which has no such heading, keeps the card's.
+        view = live_view()
+        view["live"].append({"id": "deep-dive", "state": "handoff", "paused": False, "detail": "", "external_id": None})
+        view["inbox"].append({"id": 21, "kind": "chat", "job": "deep-dive", "created": NOW - 4, "resolved": None,
+                              "action": "Ask ChatGPT", "detail": "", "resolution": None})
+        view["meta"] = {"deep-dive": {"kind": "gpt-chat", "brief": "Compare the designs.", "created": NOW - 5}}
+        detail = re.search(r'data-region="ib-detail".*?</section>', inbox(view, 21), re.S).group(0)
+        self.assertIn('class="ask-card chat-card"', detail)
+        self.assertEqual(text(detail).count("Ask GPT Pro, then paste its reply"), 1)
+        spec = {"id": "deep-dive", "kind": "gpt-chat", "brief": "Compare the designs."}
+        page = dashboard.render(opened(view, "deep-dive", kind="gpt-chat", spec=spec), NOW, token=TOKEN)
+        self.assertIn("<h3>Ask GPT Pro, then paste its reply</h3>", page)
+
     def test_a_gpt_pro_chat_hands_off_and_reads_its_reply(self):
         # A chat job waiting on you without its prompt, a Copy, the way to ChatGPT and a /reply form for that job;
         # a Codex launch card on a chat job; a chat row that does not say to ask GPT Pro or is not filed under the
@@ -3477,7 +4190,7 @@ console.log(JSON.stringify([
         self.assertIn('data-where="chat"', row)
         self.assertIn("Ask GPT Pro, then paste its reply", text(row))
         self.assertIn(">Ask GPT Pro</a>", row)
-        self.assertIn('<option value="chat">GPT Pro</option>', home)
+        self.assertNotIn('<option value="chat">GPT Pro</option>', home)  # the lane has no worker filter
         spec = {"id": "deep-dive", "kind": "gpt-chat", "brief": "Compare the three pacing designs.",
                 "model": {"requested": "gpt-6.1-sol-pro"}, "write_root": "runs/deep-dive/"}
         page = dashboard.render(opened(view, "deep-dive", kind="gpt-chat", spec=spec), NOW, token=TOKEN)
@@ -3677,10 +4390,22 @@ console.log(JSON.stringify([
         self.assertIn(">rh3-composer-agents<", page)
         self.assertIn(".c-strip .where-bar { top: auto; bottom: calc(100% + ", dashboard.STYLE)
         # on a phone, with no row under it, the composer sits at the reply box's 24px from the foot
-        self.assertIn(".sea-page > .dock:has(> .c-strip.has-repo) { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }",
+        self.assertIn(".sea-page > .dock:has(> .c-strip) { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }",
                       dashboard.STYLE)
         bare = pane(dashboard.render(live_view(), NOW, token=TOKEN))
         self.assertIn('id="compose-title" tabindex="-1">What are we building?</h1>', bare)
+
+    def test_the_line_under_the_heading_clears_it_with_no_repository_known(self):
+        # The packaged app's first run knows no repository, so its page is headed "What are we building?". The
+        # where-bar ("This Mac", the branch) sits 14px above the composer on every new-job page, but only a
+        # repository-named page made room for it: the question kept 24px and the bar ran over its foot (seen in
+        # the 0.20.1 macOS build). The room, and the phone's foot padding, must not depend on a repository.
+        bare = pane(dashboard.render(live_view(), NOW, token=TOKEN))
+        self.assertIn('class="where-bar"', bare.split('<section class="c-strip', 1)[1].split("</section>", 1)[0])
+        self.assertIn(".c-strip .compose-intro { margin-bottom: 52px; }", dashboard.STYLE)
+        self.assertNotIn(".c-strip.has-repo .compose-intro { margin-bottom", dashboard.STYLE)
+        self.assertIn(".sea-page > .dock:has(> .c-strip) { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }",
+                      dashboard.STYLE)
 
     def test_every_floating_surface_is_cut_from_one_navy(self):
         # Menus and the model picker floated on navy glass while the Cancel popover and the toast were neutral grey:
@@ -3847,6 +4572,27 @@ console.log(JSON.stringify([
         self.assertIn('<span class="lines mono">last 200 lines</span>', page)
         self.assertNotIn('<div class="jd-dock">', page)
 
+    def test_a_live_log_in_view_does_not_count_itself(self):
+        # r26: a stalled job's open fold read 'Output · 1 line' over its one line. A live log of twenty lines or
+        # fewer fits the open card without scrolling, so its summary counts nothing; a kept tail or a log that
+        # scrolls keeps its count.
+        stalled = opened(live_view(), "live-job", kind="local-shell", state="stalled")
+        stalled["open"]["log"] = "still here"
+        summary = re.search(r'<summary class="worked-summary">.*?</summary>',
+                            pane(dashboard.render(stalled, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn('<span class="worked-output">Output</span>', summary)
+        self.assertNotIn('class="lines', summary)
+        running = opened(live_view(), "live-job", kind="local-shell")
+        running["open"]["log"] = "\n".join(f"line {n}" for n in range(50))
+        summary = re.search(r'<summary class="worked-summary">.*?</summary>',
+                            pane(dashboard.render(running, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn('<span class="lines mono">50 lines</span>', summary)
+        cut = opened(live_view(), "live-job", kind="local-shell")
+        cut["open"].update(log="one\ntwo", log_cut=True)
+        summary = re.search(r'<summary class="worked-summary">.*?</summary>',
+                            pane(dashboard.render(cut, NOW, token=TOKEN)), re.S).group(0)
+        self.assertIn('<span class="lines mono">last 2 lines</span>', summary)
+
     def test_a_job_keeps_its_full_request_and_searchable_title(self):
         # A clipped request or a palette entry too long to read would make it harder to identify the job.
         view = opened(live_view(), "live-job")
@@ -3974,19 +4720,69 @@ console.log(JSON.stringify([
         self.assertEqual(needs.count('class="p-row"'), badge)
         self.assertNotIn('<p class="p-sec">Jobs</p>', pal)
         row = dashboard.STYLE.split(".p-row {", 1)[1].split("}", 1)[0]
-        self.assertIn("grid-template-columns: 20px minmax(0, 1fr) 240px auto", row)
+        self.assertIn("grid-template-columns: 20px minmax(0, 1fr) 240px 48px auto", row)
         meta = dashboard.STYLE.split(".p-s {", 1)[1].split("}", 1)[0]
         for rule in ("flex-wrap: wrap", "justify-content: flex-end", "height: 20px", "line-height: 20px",
                      "overflow: hidden"):
             self.assertIn(rule, meta)
         self.assertNotIn("text-overflow", meta)
 
+    def test_a_palette_group_of_one_state_does_not_repeat_its_word(self):
+        # critic r26 F3: every Ended today row said 'Done ·' under a heading that already says they ended, beside the
+        # done ring, on two lines on a phone. A group whose rows all share one state word drops it and is one line.
+        page = dashboard.render(live_view(), NOW, token=TOKEN)
+        pal = re.search(r'<dialog class="pal".*?</dialog>', page, re.S).group(0)
+        done = re.search(r'<a class="p-row one" role="option" data-id="finished-job"[^>]*>.*?</a>', pal, re.S)
+        self.assertIsNotNone(done, "the Ended today row is a one-line row")
+        self.assertNotIn('class="p-w"', done.group(0))
+        # a group of mixed states keeps each word: it is what tells them apart
+        mixed = re.search(r'<a class="p-row" role="option" data-id="broke-job"[^>]*>.*?</a>', pal, re.S).group(0)
+        self.assertIn('<span class="p-w">Failed</span>', mixed)
+        phone = dashboard.STYLE.split("@media (max-width: 600px) {\n  .p-row {", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".p-row.one { grid-template-rows: auto;", phone)
+        self.assertIn(".p-row.one .p-s { display: none;", phone)
+
+    def test_every_palette_row_keeps_its_time_on_the_title_line(self):
+        # On a phone a 'Needs you' or 'Live' row kept its time in the grey second line ('Failed · 05:31'), while an
+        # 'Ended today' row put it on the title line's right — one list with times in two places, so scanning by
+        # time broke at the group boundary. Every row's time is a cell of its own after the grey line's span, and
+        # the phone sheet's third column holds it on the title line for every row, where the one-line rows always
+        # had it; a row with no time keeps its layout, and the grey line keeps the state word only.
+        view = live_view()
+        view["live"].append({"id": "running-job", "state": "running", "paused": False, "detail": "",
+                             "external_id": None})
+        view["meta"] = {"running-job": {"kind": "local-shell", "started": NOW - 1800},
+                        "finished-job": {"kind": "local-shell", "updated": NOW - 600}}
+        pal = re.search(r'<dialog class="pal".*?</dialog>', dashboard.render(view, NOW, token=TOKEN), re.S).group(0)
+        timed = 0
+        for row in re.findall(r'<a class="p-row[^>]*>.*?</a>', pal, re.S):
+            grey = re.search(r'<span class="p-s">[^<]*(?:<span [^>]*>[^<]*</span>)*</span>', row)
+            self.assertIsNotNone(grey)
+            when = row.find('<span class="p-when')
+            if when == -1:
+                continue  # a row with no time keeps its layout
+            timed += 1
+            self.assertNotIn('class="p-when', grey.group(0), "the time is inside the grey line")
+            self.assertEqual(when, grey.end(), "the time is not a cell of its own after the grey line")
+        self.assertGreaterEqual(timed, 3)  # Needs you, Live and Ended today rows all carry a time
+        row = re.search(r'<a class="p-row" role="option" data-id="live-job"[^>]*>.*?</a>', pal, re.S).group(0)
+        self.assertRegex(row, r'<span class="p-s"><span class="p-w">[^<]+</span></span>'
+                              r'<span class="p-when mono num">[^<]+</span>')
+        # the phone sheet gives every row a title-line column for it and pins it there
+        phone = dashboard.STYLE.split("@media (max-width: 600px) {\n  .p-row {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("grid-template-columns: 20px minmax(0, 1fr) auto", phone.split("}", 1)[0])
+        self.assertIn(".p-row .p-when { grid-area: 1 / 3", phone)
+        # on a wide window the time's column is one fixed width, so '15:37' and '23 Nov' rows keep the state column on
+        # one edge
+        self.assertIn("@media (min-width: 601px) { .p-row { grid-template-columns: 20px minmax(0, 1fr) 290px 48px auto; } }",
+                      dashboard.STYLE)
+
     def test_on_a_phone_the_clashing_names_brief_leaves_the_grey_line(self):
         # Two listed jobs that share a name tell their palette rows apart with the shared name on the grey line,
-        # in a span of its own after the time; on a phone that third phrase is cut to letters that name nothing
-        # ('In the research-harness …'), so the stylesheet hides it under 480px and the row reads 'Running ·
-        # 13:46'. The id still leads the title, the data-id still finds the row when typed, and a name that does
-        # not clash never carries the span.
+        # in a span of its own after the state word; on a phone that second phrase is cut to letters that name
+        # nothing ('In the research-harness …'), so the stylesheet hides it under 480px and the grey line keeps
+        # the state alone. The id still leads the title, the data-id still finds the row when typed, and a name
+        # that does not clash never carries the span.
         view = live_view()
         view["meta"] = {**view.get("meta", {}),
                         "live-job": {"kind": "local-shell", "brief": "Same brief."},
@@ -3997,8 +4793,8 @@ console.log(JSON.stringify([
             row = re.search(rf'<a class="p-row" role="option" data-id="{jid}"[^>]*>.*?</a>', pal, re.S).group(0)
             self.assertIn(f'<span class="p-t">{jid}</span>', row)
             self.assertRegex(row, r'<span class="p-s"><span class="p-w">[^<]+</span>'
-                                   r'<span class="p-when mono num">[^<]+</span>'
-                                   r'<span class="p-b">Same brief</span>')
+                                   r'<span class="p-b">Same brief</span></span>'
+                                   r'<span class="p-when mono num">[^<]+</span>')
         other = re.search(r'<a class="p-row" role="option" data-id="broke-job"[^>]*>.*?</a>',
                           pal, re.S).group(0)
         self.assertNotIn('class="p-b"', other)
@@ -4046,6 +4842,119 @@ console.log(JSON.stringify([
             self.assertIn("Local step finished", shown)
             self.assertIn("Last 24 h: 1 done", shown)
             self.assertFalse(dest.with_suffix(".html.tmp").exists())
+
+
+
+class TalkPageTest(unittest.TestCase):
+    """The Chat page at /talk: a plain shell talk.js fills, reached from the sidebar and the palette."""
+
+    def talk(self):
+        return dashboard.render({**live_view(), "talk": True, "job_policy": {
+            "codex-cloud": {"models": ["gpt-6.1-sol"]}, "claude-local": {"models": ["claude-opus-5-5"]}}},
+            NOW, token=TOKEN)
+
+    def test_the_chat_page_renders_its_shell(self):
+        page = self.talk()
+        self.assertIn("<title>Chat · Research harness</title>", page)
+        self.assertIn('data-open="talk"', page)
+        body = pane(page)
+        self.assertIn("data-talk>", body)
+        tags = Page(body).tags
+        textarea = [a for t, a in tags if t == "textarea"]
+        self.assertEqual([a.get("name") for a in textarea], ["text", "system"])  # the message, then the system prompt
+        files = [a for t, a in tags if t == "input" and a.get("type") == "file"]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(set(files[0]["accept"].split(",")), {"image/png", "image/jpeg", "image/webp", "image/gif"})
+        self.assertIn("multiple", files[0])
+        self.assertIn("data-talk-job-open", body)  # a button opens "Make this a job" in a dialog
+        job = re.search(r"<form[^>]*data-talk-job>.*?</form>", body, re.S).group(0)
+        kinds = re.findall(r'<option value="([^"]*)">', re.search(r'<select name="kind">.*?</select>', job).group(0))
+        self.assertEqual(kinds, ["local-agent", "local-shell", "codex-cloud", "gpt-chat"])
+        self.assertIn("data-talk-key-remove", body)  # a saved key can be taken back out
+        self.assertIn("[data-talk] :is(textarea,select,input){max-width:100%", body)  # nothing runs off a phone
+        self.assertIn("[data-talk] fieldset{min-width:0}", body)  # nor the composer's fieldset, sized to its model list
+        for field in ('type="checkbox" name="swarm"', 'name="repo"', 'name="check"', 'name="effort"'):
+            self.assertIn(field, job)
+        # the policy's models, each tied to the route it runs on
+        self.assertIn('value="gpt-6.1-sol" data-route="codex-cloud"', job)
+        self.assertIn('value="claude-opus-5-5" data-route="local-agent"', job)
+        self.assertIn('role="alert" hidden', body)  # where talk.js says the backend is missing
+
+    def test_the_chat_page_takes_v01s_layout_and_the_new_chat_controls(self):
+        # The conversations in a column of their own, the messages in a log between the header and the composer, and
+        # the composer carrying the model picker, a model filter and the system prompt. A page that loses any of
+        # them, or a talk.js that stops sending the prompt, steering or queueing, or tagging delivered messages, fails.
+        body = pane(self.talk())
+        side = re.search(r'<section class="talk-side".*?</section>', body, re.S).group(0)
+        self.assertIn("data-talk-convs", side)
+        self.assertIn("data-talk-new", side)
+        main = re.search(r'<section class="talk-main".*?</section>', body, re.S).group(0)
+        self.assertLess(main.index('class="talk-head"'), main.index("data-talk-messages"))
+        self.assertLess(main.index("data-talk-messages"), main.index("data-talk-composer"))
+        composer = re.search(r"<form[^>]*data-talk-composer>.*?</form>", body, re.S).group(0)
+        for hook in ("data-talk-route", "data-talk-model-q", "data-talk-system-open", "data-talk-keys-open",
+                     "data-talk-send", "data-talk-cancel", "data-talk-steer-hint"):
+            self.assertIn(hook, composer)
+        # Send is the box's last control, at its foot; Cancel shows only while a reply runs
+        send = re.search(r'<span class="talk-send">(.*?)</span>', composer).group(1)
+        self.assertTrue(send.endswith("data-talk-send>Send</button>"), send)
+        self.assertIn("data-talk-cancel hidden>", send)
+        self.assertIn("Pi reads this after the reply it is writing; Cancel stops it now.", composer)
+        # v0.1's system prompt: a dialog with the prompt, Save and Cancel, not a fold that grows the composer
+        system = re.search(r"<dialog[^>]*data-talk-system-dialog.*?</dialog>", body, re.S).group(0)
+        for hook in ('id="talk-system"', 'form="talk-system-f"', "data-talk-system-save>Save<", 'value="cancel"'):
+            self.assertIn(hook, system)
+        self.assertNotIn("<details", body)  # no fold anywhere on the page: the job and the keys open dialogs too
+        # the conversation's actions wait for a conversation, under its title
+        self.assertRegex(body, r'<h1 id="talk-title"[^>]*>New chat</h1><div class="talk-acts" data-talk-acts hidden>')
+        source = (dashboard._WEB / "talk.js").read_text(encoding="utf-8")
+        for said in ("'/system'", "body.system = system", "'Steer'", "'Queue'", "'steered'", "'queued'", "steer === true",
+                     "'steering…'", "q('[data-talk-steer-hint]').hidden = !steer", "q('[data-talk-acts]').hidden = none"):
+            self.assertIn(said, source)
+        # one sidebar: the list moves into the app's sidebar while Chat shows, and leaves with it, and the jobs give
+        # way to it there
+        self.assertIn("bar.insertBefore(side", source)
+        self.assertIn("if (S.side) S.side.remove()", source)
+        self.assertIn('body[data-open="talk"] .side:has(.talk-side) .lane{display:none}', body)
+        # a reply is headed by its model, and the time is a hover, not a line of its own
+        self.assertIn("m.role === 'assistant' ? modelName(m)", source)
+        self.assertNotIn("el('time'", source)
+        # an API provider without a key says so: the unavailable branch must not swallow it
+        self.assertIn("!off ? '' : p.kind === 'api' && p.has_key === false ? ' (needs a key)' : ' (unavailable)'", source)
+        # sending stays open while a reply runs: the busy flag never disables Send
+        self.assertIn("sendBtn.disabled = ", source)
+        self.assertNotRegex(source, r"sendBtn\.disabled = [^;]*\bbusy\b")
+
+    def test_the_api_key_input_is_a_password_field_that_never_holds_a_value(self):
+        body = pane(self.talk())
+        self.assertRegex(body, r'<dialog class="talk-dlg" data-talk-keys-dialog[^>]*><header><h2 id="talk-keys-h">API keys</h2>')
+        keys = [a for t, a in Page(body).tags if t == "input" and a.get("name") == "key"]
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0].get("type"), "password")
+        self.assertNotIn("value", keys[0])
+        form = next(f for f in Forms(body).forms if "key" in f["fields"])
+        self.assertEqual(form["method"], "post")  # with the script off, a key never lands in a URL
+
+    def test_chat_has_a_nav_entry_and_a_palette_row(self):
+        href = f"/talk?t={TOKEN}"
+        home = dashboard.render(live_view(), NOW, token=TOKEN)
+        nav = re.search(r'<nav class="nav".*?</nav>', home, re.S).group(0)
+        self.assertRegex(nav, rf'<a href="{re.escape(href)}" data-nav>.*?<span>Chat</span></a>')
+        self.assertNotRegex(nav, r'href="/talk[^"]*" data-nav aria-current')
+        on_talk = re.search(r'<nav class="nav".*?</nav>', self.talk(), re.S).group(0)
+        self.assertRegex(on_talk, rf'<a href="{re.escape(href)}" data-nav aria-current="page">')
+        palette = re.search(r'<dialog class="pal".*?</dialog>', home, re.S).group(0)
+        self.assertIn(f'href="{href}" data-nav>', palette)
+        snapshot = dashboard.render(full_view(), NOW)
+        self.assertNotIn("/talk", snapshot)
+
+    def test_talk_js_rides_in_the_one_app_script(self):
+        page = self.talk()
+        self.assertEqual(re.findall(r'<script src="([^"]+)"', page), ["/app.js"])
+        source = (dashboard._WEB / "talk.js").read_text(encoding="utf-8")
+        self.assertIn(source, dashboard.SCRIPT)
+        self.assertIn("/talk/api/", source)
+        self.assertNotRegex(source, r"https?://(?!/)[a-z]")  # it loads nothing from off the machine
 
 
 if __name__ == "__main__":

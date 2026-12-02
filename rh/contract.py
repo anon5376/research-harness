@@ -14,6 +14,7 @@ from rh import seats
 
 KINDS = ("codex-cloud", "local-shell", "gpt-chat")
 CAPABILITIES = ("commit", "push", "git", "python", "net", "loopback", "sysctl", "gpu", "browser")
+PERMISSION_MODES = ("workspace-edits", "plan", "restricted", "no-prompt")
 JOB_ID_RE = re.compile(r"^(?!.*\.\.)(?!.*(?:\.|\.lock)$)[a-z0-9][a-z0-9._-]{0,62}\Z")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -124,6 +125,17 @@ def normalize(raw):
     timeout = spec["timeout_min"]
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
         raise ContractError("timeout_min must be a number of minutes above 0")
+    mode = spec.setdefault("permission_mode", "workspace-edits")
+    if mode not in PERMISSION_MODES:
+        raise ContractError(f"permission_mode must be one of {', '.join(PERMISSION_MODES)}")
+    if "max_turns" in spec and spec["max_turns"] is not None:
+        mt = spec["max_turns"]
+        if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
+            raise ContractError("max_turns must be an integer >= 1")
+    if "max_budget_usd" in spec and spec["max_budget_usd"] is not None:
+        mb = spec["max_budget_usd"]
+        if isinstance(mb, bool) or not isinstance(mb, (int, float)) or mb <= 0:
+            raise ContractError("max_budget_usd must be a number > 0")
     # An agent's last message (answer.md) is shown as a message on the job page ("chat") or listed as a file ("file").
     if spec.get("answer", "chat") not in ("chat", "file"):
         raise ContractError("answer must be chat or file")
@@ -165,7 +177,9 @@ def preflight(spec, caps, policy, view):
     ended = ("failed", "blocked", "capacity", "truncated", "aborted", "no_result", "cancelled")
     for up in spec["after"]:
         st = view.states.get(up)
-        if st is None:
+        if up == spec["id"]:
+            holds.append(f"after {up}: a job cannot wait on itself")
+        elif st is None:
             holds.append(f"after {up}: no such job")
         elif st == "done" or (st in ended and spec.get("after_any")):
             continue  # with after_any (a swarm's judge) a run that ended badly is simply left out

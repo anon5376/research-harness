@@ -23,7 +23,7 @@ import tomllib
 import urllib.parse
 import webbrowser
 
-from rh import chat, cli, config, contract, dashboard, gitx, goals, lease, oslock, seats
+from rh import chat, cli, config, contract, dashboard, format as fmt, gitx, goals, hierarchy, lease, oslock, seats, talk
 from rh.ledger import TERMINAL, Ledger
 from rh.supervisor import AlreadyRunning, single_instance
 
@@ -46,7 +46,9 @@ _ART = {f"/{name}": dashboard._WEB / name for name in dashboard.BACKGROUNDS}
 _HOST_TTL = 2.0  # seconds a reading of this machine's load and memory pressure is reused across page loads
 _SETTLED = 86400  # how far back the Inbox looks for settled items
 _POSTS = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", "/tick", "/job", "/job/cancel",
-          "/checks", "/again", "/setup", "/handoff", "/reply", "/appearance", "/settings/swarm")
+          "/job/kill", "/job/fork",
+          "/checks", "/again", "/setup", "/handoff", "/reply", "/appearance", "/settings/swarm",
+          "/settings/swarm-presets", "/settings/swarm-active", "/settings/models", *talk.POSTS)
 # The app's check pace: every _FAST seconds for _BURST seconds after something changes; every _BUSY seconds while a
 # job is about to start or a job on this machine runs, or every _SHARED when a cloud job is also live, because each
 # pass asks Codex about it; otherwise at the supervisor's own interval. While rh supervise holds the lock, the app
@@ -54,6 +56,10 @@ _POSTS = ("/inbox/resolve", "/stop", "/resume", "/attach", "/harvest", "/land", 
 _FAST, _BURST, _BUSY, _SHARED, _RETRY = 1.5, 20, 3, 15, 5
 _TASK = re.compile(r"task_[A-Za-z0-9_]+")
 _ENV_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_FUSION_ID = re.compile(r"fusion-(.+)-(low|medium|high|xhigh|max)(-fast)?-sidekick-(.+)")
+_FAST_VARIANT = re.compile(r"-(?:fast|lightning|priority)(?=(?:-1m)?$)")
+_DEVIN_EFFORT = re.compile(r"-(none|minimal|low|medium|high|xhigh|max|thinking|ultra)(?=(?:-1m)?$)")
+_DEVIN_EFFORT_WORDS = {"low": "light", "xhigh": "extra-high"}
 _SETUP = "create and publish the cloud environment"  # how the supervisor's setup item begins
 
 
@@ -268,6 +274,63 @@ def _swarm_brief(fields):
     return brief[found.end():].strip() if found else None
 
 
+def _devin_catalog():
+    """Read account availability without starting a Devin session or changing launch policy."""
+    binary = shutil.which("devin")
+    if not binary:
+        raise ValueError("The Devin CLI is not installed.")
+    try:
+        result = subprocess.run([binary, "models", "list", "--format", "json"], capture_output=True,
+                                text=True, encoding="utf-8", timeout=12, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("The Devin CLI did not return its model catalog.") from None
+    if result.returncode:
+        raise ValueError(f"Devin could not list models (exit {result.returncode}).")
+    try:
+        source = json.loads(result.stdout)["families"]
+        families, fusion, labels, leads = [], [], {}, {}
+        for family in source:
+            if family["slug"] == "fusion":
+                fusion = family["variants"]
+                continue
+            variants = []
+            for model in family["variants"]:
+                uid, label = model["model_uid"], model["label"]
+                labels[uid] = label
+                leads[uid] = family["family_label"]
+                standard = _FAST_VARIANT.sub("", uid)
+                effort = _DEVIN_EFFORT.search(standard)
+                edition = _DEVIN_EFFORT.sub("", standard)
+                level = effort[1] if effort else ""
+                if not level:  # some default variants give their effort in the label only
+                    implicit = re.search(r" (Medium|High|Max)(?: 1M)?$", label)
+                    level = implicit[1].lower() if implicit else "default"
+                variants.append({"id": uid, "label": label, "edition": edition,
+                                 "effort": _DEVIN_EFFORT_WORDS.get(level, level),
+                                 "price": model.get("cost_summary") or model.get("cost_tier", ""),
+                                 "fast": uid != standard})
+            if variants:
+                families.append({"id": family["slug"], "label": family["family_label"], "variants": variants})
+        combinations = []
+        for model in fusion:
+            uid = model["model_uid"]
+            match = _FUSION_ID.fullmatch(uid)
+            if match is None:
+                raise ValueError("Unrecognized Fusion model identifier.")
+            lead, effort, fast, sidekick = match.groups()
+            standard = sidekick.removesuffix("-priority") if fast else sidekick
+            lead_label = leads.get(f"{lead}-{effort}") or model["label"].removeprefix("Fusion (").split(" + ", 1)[0]
+            if f"{lead}-{effort}" not in leads:
+                lead_label = re.sub(r" (?:Low|Medium|High|Extra High|Max)(?: Fast)?$", "", lead_label)
+            combinations.append({"id": uid, "lead": lead_label, "pair": f"{lead}/{standard}",
+                                 "effort": _DEVIN_EFFORT_WORDS.get(effort, effort),
+                                 "sidekick": labels.get(standard) or labels.get(sidekick) or sidekick,
+                                 "fast": bool(fast), "price": model.get("cost_summary") or model.get("cost_tier", "")})
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("The Devin CLI returned an unrecognized model catalog.") from None
+    return {"families": families, "fusion": combinations}
+
+
 def swarm_choices():
     """The models a swarm may run: Claude's and Devin's in the dated policy. Codex models are left out, so a swarm
     never spends the owner's ChatGPT plan."""
@@ -276,37 +339,68 @@ def swarm_choices():
     return [m for table in ("devin-local", "claude-local") for m in policy.get(table, {}).get("models", [])]
 
 
+def team_models():
+    """Every model a swarm preset may name, as [(model, provider)], in the policy's order: Devin's free SWE-2 models,
+    Claude's, then Codex's, which spend the ChatGPT plan and say so in the editor."""
+    policy_path = config.REPO / "policy.toml"
+    policy = contract.load_policy(policy_path) if policy_path.is_file() else {}
+    return [(m, prov) for table, prov in (("devin-local", "devin"), ("claude-local", "claude"), ("codex-cloud", "codex"))
+            for m in policy.get(table, {}).get("models", [])]
+
+
+def _swarm_view(cfg):
+    """What the page needs to draw the swarm: the quick ticks, the presets and which is active, and the models."""
+    return {**cfg.get("swarm", {}), "choices": swarm_choices(), "presets": hierarchy.load(cfg["home"]),
+            "team_models": team_models()}
+
+
 def _swarm_file(cfg, draft):
     """A /swarm from the composer as a goal file, (judge id, TOML): one run of the brief on each model Settings
     names (w1, w2, ...), then a judge that waits until they have all ended and keeps the best work of those that
     finished, as its own answer and changes."""
     swarm = cfg.get("swarm", {})
-    models = [m for m in swarm.get("models", []) if m][:SWARM_MAX]
-    judge = swarm.get("judge") or (models[0] if models else "")
-    if not models:
-        raise ValueError("no swarm models are set: choose them in Settings")
-    allowed = swarm_choices()
-    if bad := [m for m in (*models, judge) if m not in allowed]:
-        raise ValueError(f"swarm model {bad[0]} is not a Claude or Devin model in the policy: allowed {allowed}")
+    presets = hierarchy.load(cfg["home"])
+    preset = hierarchy.find(presets, presets["active"])
+    if preset is None:  # the quick swarm: the models Settings ticks, Claude's and Devin's only
+        models = [m for m in swarm.get("models", []) if m][:SWARM_MAX]
+        judge = swarm.get("judge") or (models[0] if models else "")
+        if not models:
+            raise ValueError("no swarm models are set: choose them in Settings")
+        allowed = swarm_choices()
+        if bad := [m for m in (*models, judge) if m not in allowed]:
+            raise ValueError(f"swarm model {bad[0]} is not a Claude or Devin model in the policy: allowed {allowed}")
+        preset = hierarchy.quick(models, judge)
     gid, home = draft["id"].strip(), Path(cfg["home"])
+    planned = hierarchy.plan(preset)
+    lead_plans = any(p["plan"] for p in planned)
     jobs = []
-    for n, model in enumerate(models, 1):
-        _, text = _job_file({**draft, "id": f"w{n}", "kind": "local-agent", "model": model, "effort": ""},
-                            cfg["repo"]["path"])
-        jobs.append(tomllib.loads(text))
-    _, text = _job_file({**draft, "id": "best", "kind": "local-agent", "model": judge, "effort": ""},
-                        cfg["repo"]["path"])
-    best = tomllib.loads(text)
-    for job in jobs:
-        best["command"] += ["--swarm", str(home / "runs" / f"{gid}.{job['id']}")]
-    if swarm.get("check"):  # the harness checks each run's changes before the judge reads them
-        best["command"] += ["--check", str(swarm["check"])]
-    best["after"], best["after_any"] = [job["id"] for job in jobs], True
+    for p in planned:
+        brief = hierarchy.PLAN_ASK + "\n\n" + draft["brief"] if p["plan"] else draft["brief"]
+        try:
+            _, text = _job_file({**draft, "id": p["id"], "kind": "local-agent", "model": p["model"],
+                                 "effort": p["effort"], "brief": brief}, cfg["repo"]["path"])
+        except ValueError as e:
+            raise ValueError(f"swarm preset {preset['name']}: its {p['name'].lower()} ({p['id']}): {e}") from None
+        job = tomllib.loads(text)
+        if p["prompt"]:
+            job["command"] += ["--role", p["prompt"]]
+        if lead_plans and p["work"] and not p["plan"]:  # every agent that works reads its lead's plan first
+            job["command"] += ["--context", str(home / "runs" / f"{gid}.plan" / "answer.md")]
+            job["after"] = ["plan"]
+        if p["team"]:  # a judge: it compares its team's work, each checked first when Settings names a check
+            for t in p["team"]:
+                job["command"] += ["--swarm", str(home / "runs" / f"{gid}.{t}")]
+            if swarm.get("check"):
+                job["command"] += ["--check", str(swarm["check"])]
+            # the lead also lists the plan, so its page shows the whole team
+            job["after"] = (["plan"] if lead_plans and p["id"] == "best" else []) + list(p["team"])
+            job["after_any"] = True
+        jobs.append(job)
     said = draft["brief"].replace("\r\n", "\n").strip()
     card = {"said": said, "form": "the chosen run's answer and its changes",
             "done_when": "the judge has kept the best work of the runs that finished"}
     text = (_toml({"id": gid}) + "\n[card]\n" + _toml(card)
-            + "".join("\n[[jobs]]\n" + _toml(job) for job in (*jobs, best)))
+            + "".join("\n[[jobs]]\n" + _toml(job) for job in jobs))
     for raw in goals.expand(tomllib.loads(text)):
         contract.normalize(raw)
     return f"{gid}.best", text
@@ -428,6 +522,13 @@ def _action(cfg, path, fields):
         return ["cloud", "handoff", "--", value("job")]
     if path == "/job/cancel":
         return ["job", "cancel", "--reason=" + value("reason"), "--", value("job")]
+    if path == "/job/kill":
+        return ["job", "kill", "--reason=" + (value("reason").strip() or "killed from the app"), "--", value("job")]
+    if path == "/job/fork":
+        argv = ["job", "fork"]
+        if value("changed").strip():
+            argv.append("--changed=" + value("changed").strip())
+        return [*argv, "--", value("job")]
     if path == "/job" and "swarm" in fields:
         _, text = _swarm_file(cfg, _draft(fields))
         return ["goal", "add", "--", str(_upload(cfg, value("id").strip(), ".toml", text))]
@@ -444,6 +545,20 @@ def _action(cfg, path, fields):
             raise ValueError("an environment ID is letters, digits, dot, dash, underscore or colon")
         return ["config", "set", "cloud.env_id", env]
     return ["supervise", "--once"]  # /tick without the app's checks, checked by the request handler
+
+
+def _submit_job(cfg, fields, swarm_check=None):
+    """Submit the composer fields from either the form or a conversation."""
+    fields.pop("swarm", None)  # only a brief that starts with /swarm asks for one
+    if (brief := _swarm_brief(fields)) is not None:
+        fields["brief"], fields["swarm"] = [brief], ["1"]
+        if swarm_check:
+            shlex.split(swarm_check)
+            cfg = {**cfg, "swarm": {**cfg.get("swarm", {}), "check": swarm_check}}
+    _auto_id(cfg, fields)
+    made = _value(fields, "id").strip() + (".best" if "swarm" in fields else "")
+    code, output = _call(cfg, _action(cfg, "/job", fields))
+    return made, code, output
 
 
 def _swarm_said(swarm):
@@ -480,6 +595,8 @@ def _say(path, fields, ok, made=None, swarm=None):
         "/reply": f"Saved the reply. {job} is done.",
         "/land": f"Saved to the local branch cloud/{job}.",
         "/job/cancel": f"Cancelled {job}.",
+        "/job/kill": f"Killed {job}.",
+        "/job/fork": f"Forked {job} into {made or 'a new run'}.",
         "/tick": "Checked.",
         "/setup": "Environment ID saved. Cloud jobs start on the next check.",
     }.get(path, "Done.")
@@ -649,9 +766,9 @@ _HEADS = {}  # answer.md path -> (mtime_ns, first line): the list asks for every
 
 
 def _kept(cfg, job):
-    """The run a finished swarm judge kept ("w1", "combined" or "none"), from its swarm-result.json; "" for any other
-    job or when the judge left none."""
-    if not job["spec"].get("after_any") or job.get("state") != "done":
+    """The run a done or failed swarm judge kept ("w1", "combined" or "none"), from its swarm-result.json; "" for
+    any other job or when the judge left none."""
+    if not job["spec"].get("after_any") or job.get("state") not in ("done", "failed"):
         return ""
     root = _outputs(cfg, {"job": job})
     found = root / "swarm-result.json" if root else None
@@ -900,6 +1017,7 @@ class _Checks:
 
 class _Server(http.server.HTTPServer):
     checks = None
+    talk = None
 
     def server_bind(self):
         # HTTPServer asks the resolver for the host's full name, which can hang on a machine whose reverse lookup
@@ -913,6 +1031,8 @@ class _Server(http.server.HTTPServer):
         super().serve_forever(poll_interval)
 
     def server_close(self):
+        if self.talk:
+            self.talk.close()
         if self.checks:
             self.checks.stop()
         super().server_close()
@@ -930,9 +1050,12 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
     # Two first opens of a new ledger at once (the loop's and a page's) can fail with "database is locked", so the
     # ledger is created here, before either runs.
     Ledger(Path(cfg["home"]) / "ledger.db").close()
+    direct_chat = talk.Talk(cfg)
     loop = _Checks(cfg, supervisor) if checks else None
     spec_text = None  # `rh env spec`, read once, for the Codex cloud setup card
     host_seen = [0.0, None]  # when this machine was last read, and what it said
+    devin_seen = (0.0, None)
+    devin_lock = threading.Lock()
 
     def machine():
         if host_seen[1] is None or time.monotonic() - host_seen[0] > _HOST_TTL:
@@ -945,6 +1068,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             code, output = _call(cfg, ["env", "spec"])
             spec_text = output if code == 0 else ""
         return spec_text
+
+    def devin_catalog():
+        nonlocal devin_seen
+        with devin_lock:
+            if devin_seen[1] is None or time.monotonic() - devin_seen[0] > 300:
+                devin_seen = (time.monotonic(), _devin_catalog())
+            return devin_seen[1]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -1002,6 +1132,94 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             values = fields.get("t", [])
             return len(values) == 1 and secrets.compare_digest(values[0].encode(), token.encode())
 
+        def json_reply(self, code, value):
+            self.reply(code, json.dumps(value), content_type="application/json; charset=utf-8")
+
+        def talk_get(self, path):
+            parts = path.split("/")
+            try:
+                if path == talk.API_PATH + "/providers":
+                    value = direct_chat.providers()
+                elif path == talk.CONVERSATIONS:
+                    value = direct_chat.conversations()
+                elif len(parts) == 5 and path.startswith(talk.CONVERSATIONS + "/") and talk.ID.fullmatch(parts[4]):
+                    value = direct_chat.get(parts[4])
+                elif len(parts) == 5 and parts[1:3] == ["talk", "image"]:
+                    data, mime = direct_chat.image(*parts[3:])
+                    self.reply(200, data, content_type=mime)
+                    return
+                else:
+                    raise talk.TalkError("route not found", 404)
+            except talk.TalkError as error:
+                self.json_reply(error.status, {"error": str(error)})
+            except OSError:
+                self.json_reply(500, {"error": "chat storage unavailable"})
+            else:
+                self.json_reply(200, value)
+
+        def talk_job(self, cid, data):
+            brief, last_user = direct_chat.job_brief(cid)
+            fields = {name: [talk._string(data, name)] for name in ("kind", "model", "effort")}
+            repo = talk._string(data, "repo")
+            if repo and Path(repo).expanduser().resolve() != Path(cfg["repo"]["path"]).resolve():
+                fields["input_path"] = [repo]
+            check = talk._string(data, "check")
+            swarm = data.get("swarm", False)
+            if not isinstance(swarm, bool):
+                raise talk.TalkError("swarm must be true or false")
+            swarm = swarm or bool(_SWARM.match(last_user))
+            fields["brief"] = ["/swarm\n" + brief if swarm else brief]
+            if not swarm:
+                fields["accept"] = [check]
+                if _value(fields, "kind") == "local-shell":
+                    if not last_user.strip():
+                        raise talk.TalkError("for a shell job, enter the command as your last message")
+                    fields["command"] = [last_user]
+            made, code, output = _submit_job(cfg, fields, swarm_check=check)
+            if code:
+                raise talk.TalkError(output.strip()[:2000] or "job creation failed")
+            direct_chat.link_job(cid, made)
+            if loop:
+                loop.nudge()
+            return made
+
+        def talk_post(self, path, action, raw):
+            status, value = 200, {"ok": True}
+            try:
+                data = json.loads(raw) if raw else {}
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object")
+                if path == talk.CONVERSATIONS:
+                    value = {"id": direct_chat.create(data)}
+                elif path == talk.KEYS:
+                    direct_chat.save_key(data)
+                elif action:
+                    cid, name = action.groups()
+                    if name == "send":
+                        direct_chat.send(cid, data)
+                        status = 202
+                    elif name == "cancel":
+                        direct_chat.cancel(cid)
+                    elif name == "rename":
+                        direct_chat.rename(cid, data)
+                    elif name == "system":
+                        direct_chat.set_system(cid, data)
+                    elif name == "delete":
+                        direct_chat.delete(cid)
+                    elif name == "job":
+                        value = {"job": self.talk_job(cid, data)}
+                else:
+                    raise talk.TalkError("route not found", 404)
+            except talk.TalkError as error:
+                status, value = error.status, {"error": str(error)}
+            except (UnicodeError, json.JSONDecodeError, RecursionError):
+                status, value = 400, {"error": "invalid JSON"}
+            except (ValueError, contract.ContractError) as error:
+                status, value = 400, {"error": str(error)}
+            except OSError:
+                status, value = 500, {"error": "chat storage unavailable"}
+            self.json_reply(status, value)
+
         def page(self, extra=None, status=200):
             """Render the app over the status view plus `extra`, and hand it the last action's result once."""
             nonlocal last_result
@@ -1016,7 +1234,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             view.update({"can_add": True, "compose": draft or {}, "meta": meta, "settled": settled,
                          "background": cfg.get("appearance", {}).get("background"),
                          "tint": cfg.get("appearance", {}).get("tint"),
-                         "swarm": {**cfg.get("swarm", {}), "choices": swarm_choices()},
+                         "theme": cfg.get("appearance", {}).get("theme"),
+                         "hidden_models": cfg.get("composer", {}).get("hidden_models", []),
+                         "swarm": _swarm_view(cfg),
                          "cloud_ready": ready, "checks": loop.state() if loop else None, "seats": _seats(cfg),
                          "host": machine(), "pacing": {k: cfg["cloud"].get(k) for k in ("min_gap_s", "max_per_hour")},
                          **(extra or {})})
@@ -1071,6 +1291,9 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 # Same-origin code with no data in it; the page that loads it is the part behind the token.
                 self.reply(200, dashboard.SCRIPT, content_type="text/javascript; charset=utf-8")
                 return
+            if target.path == "/bg.js":  # the styled theme's field, as data-free as /app.js
+                self.reply(200, dashboard.BG_SCRIPT, content_type="text/javascript; charset=utf-8")
+                return
             if target.path in _FONTS:
                 # The two faces the page names, from a fixed list; like the script, they carry no data.
                 self.reply(200, _FONTS[target.path].read_bytes(), content_type="font/woff2")
@@ -1082,7 +1305,17 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if not self.valid_token(query_fields):
                 self.reply(403)
                 return
+            if target.path.startswith((talk.API_PATH + "/", "/talk/image/")):
+                self.talk_get(target.path)
+                return
             parts = target.path.split("/")
+            if target.path == "/models/devin":
+                try:
+                    catalog, status = devin_catalog(), 200
+                except ValueError as error:
+                    catalog, status = {"error": str(error)}, 503
+                self.reply(status, json.dumps(catalog), content_type="application/json; charset=utf-8")
+                return
             if target.path == "/files":
                 # The picker behind "+": tracked files only, so nothing ignored or private to the machine is offered.
                 r = subprocess.run(["git", "-C", str(cfg["repo"]["path"]), "ls-files", "-z"], capture_output=True,
@@ -1096,6 +1329,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 self.page()
             elif target.path == "/new":
                 self.page({"open": None, "new": True})
+            elif target.path == "/talk":
+                self.page({"open": None, "talk": True})
             elif target.path == "/inbox":
                 self.page({"open": None, "box": True})
             elif len(parts) == 3 and parts[1] == "inbox" and re.fullmatch(r"[0-9]{1,12}", parts[2]):
@@ -1107,6 +1342,11 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                     self.page({"open": {"id": jid, "job": None}}, 404)
                     return
                 shown["log"], shown["log_cut"] = _log(cfg, jid)
+                if shown["job"]["state"] == "stalled":  # past its limit: is it still writing, or quiet?
+                    try:
+                        shown["log_at"] = (Path(cfg["home"]) / "jobs" / jid / "out.log").stat().st_mtime
+                    except OSError:
+                        pass
                 if shown["log_cut"] and shown["job"]["state"] not in (*dashboard._PRE, *dashboard._LIVE):
                     shown["log_total"] = _log_total(cfg, jid)  # a finished log no longer grows: name its length
                 if shown["job"]["kind"] == "gpt-chat":
@@ -1135,8 +1375,34 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                                 except (OSError, ValueError):
                                     continue
                                 shown[key] = value.get("kept") if key == "swarm_kept" and isinstance(value, dict) else value
+                                if key == "swarm_kept" and isinstance(value, dict):
+                                    check = value.get("check")
+                                    if isinstance(check, str) and check:
+                                        shown["swarm_final"] = check  # the kept tree's own check, when it ran
                             skip += (name,)
                     shown["files"], shown["peek"] = _files(root, skip=skip)
+                    # Load structured RESULT.json when present (local or collected cloud worktree)
+                    res_file = root / "RESULT.json"
+                    if res_file.is_file() and not res_file.is_symlink():
+                        try:
+                            parsed_res = json.loads(res_file.read_text(encoding="utf-8"))
+                            if isinstance(parsed_res, dict):
+                                shown["result_doc"] = parsed_res
+                        except (OSError, ValueError):
+                            pass
+                    # Parse unified diff into per-file sections for inline collapsible diff review
+                    patch_file = root / "changes.patch"
+                    if not (patch_file.is_file() and not patch_file.is_symlink()):
+                        saved_p = Path(cfg["home"]) / "diffs" / f"{jid}.patch"
+                        patch_file = saved_p if saved_p.is_file() and not saved_p.is_symlink() else None
+                    if patch_file is not None:
+                        try:
+                            raw_diff = patch_file.read_text(encoding="utf-8", errors="replace")[:_FILE_MAX]
+                            parsed_diff = fmt.parse_diff_files(raw_diff)
+                            if parsed_diff:
+                                shown["diff_files"] = parsed_diff
+                        except OSError:
+                            pass
                 if shown["job"].get("spec", {}).get("after_any"):  # a swarm judge: each run's diff size
                     shown["swarm_stats"] = _swarm_stats(cfg, shown["job"])
                 if shown["job"].get("spec", {}).get("prior"):
@@ -1183,6 +1449,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if origins and origins != ["http://" + self.headers["Host"]]:
                 self.reply(403)
                 return
+            target = urllib.parse.urlsplit(self.path)
+            path = target.path
+            chat_post = path.startswith(talk.API_PATH + "/")
+            action = talk.ACTION.fullmatch(path) if chat_post else None
+            if chat_post and not self.valid_token(urllib.parse.parse_qs(target.query, keep_blank_values=True)):
+                self.reply(403)
+                return
             lengths = self.headers.get_all("Content-Length", [])
             if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
                 self.reply(400)
@@ -1195,7 +1468,8 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if length > _MAX_BODY:
                 self.reply(413)
                 return
-            if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            content_type = "application/json" if chat_post else "application/x-www-form-urlencoded"
+            if (length or not chat_post) and self.headers.get_content_type() != content_type:
                 self.reply(415)
                 return
             if self.headers.get("Transfer-Encoding"):
@@ -1207,6 +1481,12 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 if len(raw) != length:
                     self.reply(400)
                     return
+                if chat_post:
+                    if path not in _POSTS and action is None:
+                        self.json_reply(404, {"error": "route not found"})
+                    else:
+                        self.talk_post(path, action, raw)
+                    return
                 fields = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True,
                                               encoding="utf-8", errors="strict")
             except (UnicodeError, ValueError):
@@ -1215,13 +1495,40 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             if not self.valid_token(fields):
                 self.reply(403)
                 return
-            path = urllib.parse.urlsplit(self.path).path
-            if path not in _POSTS or (path == "/checks" and not loop):
+            if path not in _POSTS or path in talk.POSTS or (path == "/checks" and not loop):
                 self.reply(404)
+                return
+            if path == "/settings/models":
+                model, visible = _value(fields, "model"), _value(fields, "visible")
+                policy = contract.load_policy(config.REPO / "policy.toml")
+                routes = dashboard._model_routes(policy)
+                route = model.split("/", 1)[0]
+                choices = {f"{route}/{provider}/{selection}" for provider, _, models in routes.get(route, ())
+                           for selection in models}
+                if model not in choices or visible not in ("0", "1"):
+                    self.reply(400)
+                    return
+                with _CLI_LOCK:
+                    try:
+                        hidden = set(config.load(cfg["home"])["composer"]["hidden_models"])
+                        if visible == "1":
+                            hidden.discard(model)
+                        else:
+                            hidden.add(model)
+                        if choices <= hidden:
+                            self.reply(400, "Keep one visible model for this run location.")
+                            return
+                        saved = config.set_value("composer.hidden_models", json.dumps(sorted(hidden)), cfg["home"])
+                        cfg.setdefault("composer", {})["hidden_models"] = saved
+                    except (OSError, ValueError):
+                        self.reply(500)
+                        return
+                self.reply(204)
                 return
             if path == "/appearance":
                 chosen = {}
-                for key, allowed in (("background", dashboard.PRESETS), ("tint", dashboard.TINTS)):
+                for key, allowed in (("background", dashboard.PRESETS), ("tint", dashboard.TINTS),
+                                     ("theme", dashboard.THEMES)):
                     if key in fields:
                         chosen[key] = _value(fields, key)
                         if chosen[key] not in allowed:
@@ -1238,6 +1545,29 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         self.reply(500)
                         return
                     cfg.setdefault("appearance", {}).update(chosen)
+                if "theme" in chosen:  # a new theme is a new stylesheet: send the page back so it loads whole
+                    back = _next(fields)
+                    self.reply(303, location=back + "?" + query if back != "/" else page_path)
+                    return
+                self.reply(204)
+                return
+            if path in ("/settings/swarm-presets", "/settings/swarm-active"):
+                with _CLI_LOCK:
+                    try:
+                        if path == "/settings/swarm-presets":  # the editor sends the whole set as JSON
+                            data = json.loads(_value(fields, "data") or "{}")
+                        else:
+                            data = {**hierarchy.load(cfg["home"]), "active": _value(fields, "active")}
+                        stored = hierarchy.save(cfg["home"], data)
+                    except (ValueError, TypeError) as e:
+                        self.reply(400, str(e)[:300], content_type="text/plain; charset=utf-8")
+                        return
+                    except OSError:
+                        self.reply(500)
+                        return
+                if path == "/settings/swarm-active" and stored["active"] != (_value(fields, "active") or hierarchy.QUICK):
+                    self.reply(400, "no such preset", content_type="text/plain; charset=utf-8")
+                    return
                 self.reply(204)
                 return
             if path == "/settings/swarm":
@@ -1278,15 +1608,15 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
             else:
                 try:
                     if path == "/job":
-                        fields.pop("swarm", None)  # only a brief that starts with /swarm asks for one
-                        if (brief := _swarm_brief(fields)) is not None:
-                            fields["brief"], fields["swarm"] = [brief], ["1"]
-                        _auto_id(cfg, fields)
-                    if path in ("/job", "/again"):
-                        made = (_value(fields, "id").strip() + (".best" if "swarm" in fields else "") if path == "/job"
-                                else _again(cfg, _value(fields, "job"), "")[0])
-                    argv = _action(cfg, path, fields)
-                    code, output = _call(cfg, argv)
+                        made, code, output = _submit_job(cfg, fields)
+                    else:
+                        if path == "/again":
+                            made = _again(cfg, _value(fields, "job"), "")[0]
+                        code, output = _call(cfg, _action(cfg, path, fields))
+                        if path == "/job/fork" and code == 0:
+                            m = re.search(r"->\s+([a-z0-9][a-z0-9._-]{0,62})\b", output)
+                            if m:
+                                made = m.group(1)
                 except (OSError, ValueError, contract.ContractError) as error:
                     code, output = 1, f"rh: {error}"
                 if code == 0 and path == "/setup":
@@ -1296,7 +1626,7 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                 last_result = _result(code, output, _say(path, fields, code == 0, made, cfg.get("swarm")))
                 if loop and code == 0 and path != "/tick":
                     loop.nudge()
-                if path in ("/job", "/again"):
+                if path in ("/job", "/again", "/job/fork"):
                     # A new job opens in its own pane; a refused one goes back to the form, filled in as it was sent.
                     if path == "/job":
                         try:
@@ -1304,12 +1634,13 @@ def make_server(cfg: dict, host: str = "127.0.0.1", port: int = 0, token: str | 
                         except ValueError:
                             draft = None
                         back = f"/job/{made}" if code == 0 else "/new"
-                    elif code == 0:
+                    elif code == 0 and made:
                         back = f"/job/{made}"
             self.reply(303, location=back + "?" + query if back != "/" else page_path)
 
     server = _Server((host, port), Handler)
     server.checks = loop
+    server.talk = direct_chat
     return server, f"http://127.0.0.1:{server.server_port}{page_path}"
 
 

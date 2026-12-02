@@ -24,6 +24,11 @@ import tempfile
 import threading
 from pathlib import Path
 
+# A run that ended cleanly having said nothing and changed nothing exits with this, so the harness ends it as
+# no_result rather than done (rh/collect.py maps it, as it maps 75 to capacity).
+NO_RESULT = 66
+SILENT = "_Devin ended its turn without a final message. Its work is in the output above._"
+
 
 def _within(path, root):
     try:
@@ -32,7 +37,7 @@ def _within(path, root):
         return False
 
 
-def _devin(binary, work, brief, extra, answer):
+def _devin(binary, work, brief, extra, answer, permission_mode="workspace-edits"):
     """Run one prompt through `devin acp` (JSON-RPC over stdio) and write its last message to answer.md."""
     model = extra[extra.index("--model") + 1] if "--model" in extra else None
     proc = subprocess.Popen([binary, "acp", *(["--model", model] if model else [])], cwd=work, text=True,
@@ -50,8 +55,9 @@ def _devin(binary, work, brief, extra, answer):
         call = params.get("toolCall") or {}
         kind = call.get("kind") or "other"
         places = [loc.get("path", "") for loc in call.get("locations") or [] if isinstance(loc, dict)]
+        can_write = permission_mode != "plan"
         allow = kind in ("read", "search", "think") or (
-            kind in ("edit", "delete", "move") and places and all(_within(p, work) for p in places))
+            can_write and kind in ("edit", "delete", "move") and places and all(_within(p, work) for p in places))
         wanted = ("allow_once",) if allow else ("reject_once", "reject_always")
         option = next((o for o in params.get("options", []) if o.get("kind") in wanted
                        and o.get("optionId", "").strip() != "plan_bypass"), None)  # never bypass, as T3
@@ -123,7 +129,7 @@ def _devin(binary, work, brief, extra, answer):
     print(f"\nstopped: {stop}", flush=True)
     text = "".join(said).strip()
     if not text and stop == "end_turn":  # it happens: the turn ends on a tool call with nothing said after it
-        text = "_Devin ended its turn without a final message. Its work is in the output above._"
+        text = SILENT
     answer.write_text(text + "\n", encoding="utf-8")
     return 0 if stop == "end_turn" else 1
 
@@ -156,8 +162,11 @@ def _check(repo, run, check, scratch):
     copy = scratch / f"check-{run.name}"
     subprocess.run(["git", "clone", "--quiet", "--shared", repo, str(copy)], check=True)
     if (run / "base").is_file():
-        subprocess.run(["git", "-C", str(copy), "checkout", "--quiet", "--detach",
-                        (run / "base").read_text(encoding="utf-8").strip()], check=False)
+        commit = (run / "base").read_text(encoding="utf-8").strip()
+        moved = subprocess.run(["git", "-C", str(copy), "checkout", "--quiet", "--detach", commit],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if moved.returncode:  # checked anywhere else, a pass would be for a tree the run never made
+            return f"failed: its commit {commit[:12]} is not in the repository", moved.stderr[-2000:]
     applied = subprocess.run(["git", "-C", str(copy), "apply", "--whitespace=nowarn", str(patch)],
                              capture_output=True, text=True, encoding="utf-8", errors="replace")
     if applied.returncode:
@@ -208,6 +217,16 @@ def _judge(work, runs, brief, repo=None, check="", out=None, scratch=None):
             "why in two or three sentences.\n\nThe request:\n\n" + brief)
 
 
+def _with_plan(brief, plan):
+    """A swarm agent's brief with its lead's plan after it, read when the agent starts (the plan is written by then)."""
+    try:
+        text = plan.read_text(encoding="utf-8", errors="replace").strip()[:20000]
+    except OSError:
+        return brief
+    return brief + ("\n\nYour lead's plan for this request (follow it; where it is wrong, say so):\n\n" + text
+                    if text else "")
+
+
 def main(argv):
     provider, binary, repo, brief, extra = argv[1], argv[2], argv[3], argv[4], argv[5:]
     prior, runs = None, []
@@ -218,30 +237,56 @@ def main(argv):
         at = extra.index("--swarm")
         runs.append(Path(extra[at + 1]))
         extra = extra[:at] + extra[at + 2:]
+    role, plan = "", None
+    if "--role" in extra[:-1]:  # a swarm agent's system prompt: who it is in the team
+        at = extra.index("--role")
+        role, extra = extra[at + 1], extra[:at] + extra[at + 2:]
+    if "--context" in extra[:-1]:  # a swarm agent's lead's plan, by the path its answer is written to
+        at = extra.index("--context")
+        plan, extra = Path(extra[at + 1]), extra[:at] + extra[at + 2:]
     check = ""
     if "--check" in extra[:-1]:  # a swarm's judge: the command that checks each run's changes first
         at = extra.index("--check")
         check, extra = extra[at + 1], extra[:at] + extra[at + 2:]
+    perm_mode = "workspace-edits"
+    if "--permission-mode" in extra[:-1]:
+        at = extra.index("--permission-mode")
+        perm_mode, extra = extra[at + 1], extra[:at] + extra[at + 2:]
+    max_budget = None
+    if "--max-budget-usd" in extra[:-1]:
+        at = extra.index("--max-budget-usd")
+        max_budget, extra = extra[at + 1], extra[:at] + extra[at + 2:]
     out = Path.cwd()
     scratch = Path(tempfile.mkdtemp(prefix="rh-agent-"))
     work = scratch / "repo"
     try:
         subprocess.run(["git", "clone", "--quiet", "--shared", repo, str(work)], check=True)
+        if plan is not None:
+            brief = _with_plan(brief, plan)
         if prior:
             brief = _continue(work, prior, brief)
         if runs:
             brief = _judge(work, runs, brief, repo, check, out, scratch)
+        if role:  # the role leads, apart from the request, so the request reads as the person wrote it
+            brief = f"{role.strip()}\n\n---\n\n{brief}"
         base = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
                               encoding="utf-8", check=True).stdout.strip()
         (out / "base").write_text(base + "\n", encoding="utf-8")  # the commit the changes apply to
         answer = out / "answer.md"
         if provider == "codex":
-            code = subprocess.run([binary, "exec", "--sandbox", "workspace-write", "--cd", str(work),
+            sandbox = "read-only" if perm_mode == "plan" else "workspace-write"
+            code = subprocess.run([binary, "exec", "--sandbox", sandbox, "--cd", str(work),
                                    "--output-last-message", str(answer), *extra, brief]).returncode
         elif provider == "devin":
-            code = _devin(binary, work, brief, extra, answer)
+            code = _devin(binary, work, brief, extra, answer, permission_mode=perm_mode)
         else:
-            argv = [binary, "-p", brief, *extra, "--permission-mode", "acceptEdits", "--output-format", "text"]
+            claude_mode = {"plan": "plan", "no-prompt": "dontAsk", "restricted": "acceptEdits"}.get(
+                perm_mode, "acceptEdits")
+            argv = [binary, "-p", brief, *extra, "--permission-mode", claude_mode, "--output-format", "text"]
+            if perm_mode == "restricted":
+                argv.append("--restricted")
+            if max_budget is not None:
+                argv += ["--max-budget-usd", str(max_budget)]
             with answer.open("w", encoding="utf-8") as said:
                 code = subprocess.run(argv, cwd=work, stdin=subprocess.DEVNULL, stdout=said).returncode
         if answer.exists():  # the copy is deleted below, so its paths in the answer become repo-relative
@@ -260,8 +305,34 @@ def main(argv):
                         if not line.startswith(b"index ")]
             kept = next((run.name for run in runs if (run / "changes.patch").is_file()
                          and same((run / "changes.patch").read_bytes()) == same(diff)), "combined" if diff else "none")
-            (out / "swarm-result.json").write_text(json.dumps({"kept": kept}) + "\n", encoding="utf-8")
+            result = {"kept": kept}
+            if check and diff:  # the judge may have combined runs, so what it keeps is checked like any run
+                try:
+                    earlier = json.loads((out / "swarm-checks.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    earlier = {}
+                def same_tree(run):  # a verdict holds only for the exact tree it was given: same commit, same patch
+                    try:
+                        return ((run / "base").read_text(encoding="utf-8").strip() == base
+                                and (run / "changes.patch").read_bytes() == diff)
+                    except OSError:
+                        return False
+                whole = next((run for run in runs if run.name == kept), None)
+                verdict = earlier.get(kept) if isinstance(earlier, dict) and whole and same_tree(whole) else None
+                if not verdict:  # anything else, a combined tree or one on a newer commit, is checked now
+                    verdict, _ = _check(repo, out, check, scratch)
+                result["check"] = verdict
+                print(f"check result: {verdict}", flush=True)
+            (out / "swarm-result.json").write_text(json.dumps(result) + "\n", encoding="utf-8")
         print(f"changes.patch: {len(diff.splitlines())} lines" if diff else "no files changed")
+        said = answer.read_text(encoding="utf-8", errors="replace").strip() if answer.exists() else ""
+        if code == 0 and not diff and said in ("", SILENT):
+            print("no result: the agent ended with no answer and no changes", flush=True)
+            code = NO_RESULT
+        # a swarm judge ends failed, not done, when the work it kept fails the check, whatever the agent returned
+        if runs and result.get("check", "passed") != "passed":
+            print(f"the kept work failed its check: {result['check']}", flush=True)
+            code = code or 1
         return code
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

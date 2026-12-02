@@ -13,7 +13,8 @@ import time
 import tomllib
 from pathlib import Path
 
-from rh import __version__, bundle, chat, collect, config, contract, envspec, gitx, lease, protocol, seats
+from rh import __version__, bundle, chat, collect, config, contract, envspec, format as fmt, gitx, lease, protocol, seats
+from rh.adapters import local_shell
 from rh.ledger import LIVE, TERMINAL, Ledger, LedgerError
 
 # legacy CLI task ids (task_e_...) and the UUIDs the new environment system shows in its task URLs
@@ -25,7 +26,7 @@ def main(argv=None):
     ap.add_argument("--version", action="version", version=f"rh {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("job", help="add or show jobs")
+    p = sub.add_parser("job", help="add, show, kill, fork, resume or cancel jobs")
     js = p.add_subparsers(dest="job_cmd", required=True)
     a = js.add_parser("add", help="add a job from a TOML contract")
     a.add_argument("file", type=Path)
@@ -35,6 +36,21 @@ def main(argv=None):
     c = js.add_parser("cancel", help="cancel a job that has not started, or a stalled one")
     c.add_argument("id")
     c.add_argument("--reason", required=True)
+    k = js.add_parser("kill", help="terminate a running local job and record a cancelled receipt")
+    k.add_argument("id")
+    k.add_argument("--reason", required=True)
+    for rel_cmd, rel_help in (("fork", "branch an independent continuation from an existing job"),
+                              ("resume", "continue a stopped, blocked or finished job with preserved context")):
+        f = js.add_parser(rel_cmd, help=rel_help)
+        f.add_argument("id")
+        f.add_argument("--id", dest="new_id", help="new job id (default: derived from parent id)")
+        f.add_argument("--changed", default="", help="what changed or the follow-up instruction")
+
+    lg = sub.add_parser("logs", help="print or stream a job's output and lifecycle events")
+    lg.add_argument("id")
+    lg.add_argument("--tail", type=int, default=0, help="show only the last N log lines")
+    lg.add_argument("-f", "--follow", action="store_true", help="keep streaming until the job ends")
+    lg.add_argument("--json", action="store_true", help="emit NDJSON stream-json event/log/result records")
 
     p = sub.add_parser("status", help="one view over every job, stop, route and the inbox")
     p.add_argument("--json", action="store_true")
@@ -74,6 +90,7 @@ def main(argv=None):
     p.add_argument("--once", action="store_true")
     p.add_argument("--ticks", type=int)
     p.add_argument("--interval", type=float)
+    p.add_argument("--no-hooks", action="store_true", help="skip $RH_HOME/hooks.toml for this run")
 
     p = sub.add_parser("cloud", help="web-route helpers")
     cs = p.add_subparsers(dest="cloud_cmd", required=True)
@@ -100,6 +117,12 @@ def main(argv=None):
     c = cs.add_parser("reply", help="save ChatGPT's reply as the job's result")
     c.add_argument("id")
     c.add_argument("file", help="a UTF-8 reply file, or - for stdin")
+
+    p = sub.add_parser("mcp", help="MCP server over stdio so GPT Pro in ChatGPT can read and answer gpt-chat jobs; "
+                       "run it through OpenAI's tunnel-client (docs/gpt-pro-mcp.md)")
+    p.add_argument("--tunnel", action="store_true", help="run tunnel-client with this server as its stdio command")
+
+    sub.add_parser("research-mcp", help="MCP server over stdio for paper search and public page reading")
 
     p = sub.add_parser("land", help="commit a done cloud job's diff on local branch cloud/<job> (never pushes)")
     p.add_argument("id")
@@ -145,6 +168,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
     cfg = None
     try:
+        if args.cmd == "research-mcp":
+            from rh import mcp
+            return mcp.run_stdio(mcp.ResearchServer())
         cfg = config.load()
         return COMMANDS[args.cmd](args, cfg)
     except (LedgerError, contract.ContractError, gitx.GitError, ValueError, OSError) as e:
@@ -188,13 +214,66 @@ def cmd_job(args, cfg):
         if j["state"] == "stalled":
             print("nothing was stopped: end its task or process yourself if it still runs")
         return 0
+    if args.job_cmd == "kill":
+        j = led.job(args.id)
+        if not j:
+            raise ValueError(f"no job {args.id}")
+        if j["state"] not in ("running", "stalled", "collecting"):
+            raise ValueError(f"{args.id} is {j['state']}; only a live running/stalled job can be killed")
+        if j["route"] != "local-shell":
+            raise ValueError(f"{args.id} runs on {j['route'] or j['kind']}; kill only terminates local-shell processes")
+        run_dir = Path(cfg["home"]) / "jobs" / args.id
+        pid = int(j["external_id"] or 0)
+        killed = local_shell.terminate(run_dir, pid)
+        now = time.time()
+        led.finish(args.id, "cancelled", {
+            "route": j["route"] or "local-shell", "checks": [],
+            "model_requested": j["spec"].get("model", {}).get("requested"), "model_served": None,
+            "started": j.get("started"), "ended": now, "detail": args.reason,
+            "killed": True, "was_alive": killed["was_alive"],
+            "log_tail": local_shell.tail(run_dir),
+        })
+        for i in led.inbox():
+            if i["job"] == args.id:
+                led.inbox_resolve(i["id"], "Job killed")
+        print(f"killed {args.id}: {args.reason}")
+        return 0
+    if args.job_cmd in ("fork", "resume"):
+        old = led.job(args.id)
+        if not old:
+            raise ValueError(f"no job {args.id}")
+        if args.job_cmd == "resume" and old["state"] in LIVE:
+            raise ValueError(f"{args.id} is still {old['state']}; kill or wait before resuming, or use fork")
+        spec = json.loads(json.dumps(old["spec"]))
+        base_id = args.new_id or _next_lineage_id(led, old["id"], args.job_cmd)
+        old_root = spec.get("write_root", f"runs/{old['id']}/")
+        spec["id"] = base_id
+        spec["revision"] = int(old.get("revision") or 1) + 1
+        spec["prior"] = old["id"]
+        spec["changed"] = (args.changed or "").strip() or f"{args.job_cmd} of {old['id']}"
+        if old_root == f"runs/{old['id']}/":
+            spec["write_root"] = f"runs/{base_id}/"
+        if spec["kind"] == "local-shell" and isinstance(spec.get("command"), list):
+            cmd = list(spec["command"])
+            if any(Path(str(a)).name == "agent.py" for a in cmd) and "--prior" not in cmd:
+                cmd += ["--prior", str(Path(cfg["home"]) / old_root.rstrip("/"))]
+            spec["command"] = cmd
+        spec = contract.normalize(spec)
+        sha = old.get("pinned_sha") if spec["kind"] == "codex-cloud" else None
+        led.add_job(spec, pinned_sha=sha, parent_id=old["id"], relation=args.job_cmd)
+        print(f"{args.job_cmd}ed {old['id']} -> {spec['id']} (rev {spec['revision']})")
+        return 0
     if args.job_cmd == "show":
         j = led.job(args.id)
         if not j:
             print(f"rh: no job {args.id}", file=sys.stderr)
             return 1
-        print(json.dumps({"job": j, "receipt": led.receipt(args.id), "events": led.events(args.id)}, indent=2,
-                         default=str))
+        rec = led.receipt(args.id)
+        print(json.dumps({
+            "job": j, "pill": fmt.status_pill(j["state"]), "receipt": rec,
+            "usage": fmt.format_usage(rec), "children": [c["id"] for c in led.children(args.id)],
+            "events": led.events(args.id),
+        }, indent=2, default=str))
         return 0
     spec = contract.load(args.file)
     sha = None
@@ -204,6 +283,57 @@ def cmd_job(args, cfg):
             raise ValueError("--sha must be a full 40-hex commit")
     led.add_job(spec, pinned_sha=sha)
     print(f"added {spec['id']} ({spec['kind']}); the supervisor preflights it on its next tick")
+    return 0
+
+
+def _next_lineage_id(led, parent_id, relation):
+    prefix = f"{parent_id}.{relation}"
+    for n in range(1, 1000):
+        cand = f"{prefix}{n}"
+        if len(cand) > 63:
+            cand = f"{parent_id[:48]}.{relation[:4]}{n}"
+        if led.job(cand) is None:
+            return cand
+    raise ValueError(f"could not allocate a new id for {relation} of {parent_id}")
+
+
+def cmd_logs(args, cfg):
+    led = _ledger(cfg)
+    j = led.job(args.id)
+    if not j:
+        print(f"rh: no job {args.id}", file=sys.stderr)
+        return 1
+    run_dir = Path(cfg["home"]) / "jobs" / args.id
+    seen_seq = 0
+    seen_lines = 0
+
+    def emit(obj):
+        print(json.dumps(obj, sort_keys=True, default=str), flush=True)
+
+    while True:
+        cur = led.job(args.id)
+        if args.json:
+            for ev in led.events(args.id, since=seen_seq, limit=500):
+                seen_seq = ev["seq"]
+                emit({"type": "event", "job": args.id, "seq": ev["seq"], "ts": ev["ts"],
+                      "kind": ev["kind"], "data": ev["data"]})
+        lines = local_shell.read_log(run_dir)
+        if seen_lines == 0 and args.tail and args.tail > 0 and len(lines) > args.tail:
+            seen_lines = len(lines) - args.tail
+        for line in lines[seen_lines:]:
+            if args.json:
+                emit({"type": "log", "job": args.id, "line": line})
+            else:
+                print(line, flush=True)
+        seen_lines = len(lines)
+        if not args.follow or cur["state"] in TERMINAL:
+            if args.json and cur["state"] in TERMINAL:
+                rec = led.receipt(args.id)
+                emit({"type": "result", "job": args.id, "state": cur["state"],
+                      "pill": fmt.status_pill(cur["state"]), "usage": fmt.format_usage(rec),
+                      "receipt": rec})
+            break
+        time.sleep(0.25)
     return 0
 
 
@@ -227,12 +357,32 @@ def cmd_chat(args, cfg):
     return 0
 
 
+def cmd_mcp(args, cfg):
+    from rh import mcp
+    return mcp.run_tunnel(cfg) if args.tunnel else mcp.run(cfg)
+
+
 def _recent(jobs, now):
     """The ten newest ended jobs, plus any failure from the last day: it still waits on a person, so newer ends
-    (a swarm alone ends three) must not push it out of the status view and off the app's Needs you."""
+    must not push it out of the status view and off the app's Needs you. Ended jobs that share a spec goal (a
+    /swarm's runs and its judge) count once toward the ten: the slot is taken when the goal's newest ended job
+    is reached, and every job of a goal that got a slot is kept, so the app still folds the swarm into its
+    judge row."""
     ended = sorted((j for j in jobs if j["state"] in TERMINAL), key=lambda j: -j["updated"])
-    return [j for n, j in enumerate(ended) if n < 10 or (j["state"] not in ("done", "cancelled")
-                                                         and now - j["updated"] < 86400)]
+    kept, slots, goals = [], 0, set()
+    for j in ended:
+        goal = (j.get("spec") or {}).get("goal")
+        if goal and goal in goals:
+            kept.append(j)
+            continue
+        if slots < 10:
+            slots += 1
+            if goal:
+                goals.add(goal)
+            kept.append(j)
+        elif j["state"] not in ("done", "cancelled") and now - j["updated"] < 86400:
+            kept.append(j)
+    return kept
 
 
 def cmd_status(args, cfg):
@@ -270,7 +420,13 @@ def cmd_status(args, cfg):
         if rows:
             print(f"{title}:")
             for r in rows:
-                print(f"  {r['id']:<28} {r['state']:<10}{' PAUSED' if r['paused'] else ''} {r['detail']}")
+                extra = []
+                if r.get("duration_s") is not None:
+                    extra.append(fmt.format_duration(r["duration_s"]))
+                if r.get("usage"):
+                    extra.append(r["usage"])
+                suffix = f" ({' · '.join(extra)})" if extra else ""
+                print(f"  {r['id']:<28} {r['state']:<10} [{r['pill']:<7}]{' PAUSED' if r['paused'] else ''} {r['detail']}{suffix}")
     if view["inbox"]:
         print(f"inbox ({len(view['inbox'])} open):")
         for i in view["inbox"]:
@@ -310,8 +466,16 @@ def cmd_goal(args, cfg):
 
 def _row(led, j):
     paused = bool(led.blocking("pause", job=j["id"], route=j["spec"]["kind"]))
-    return {"id": j["id"], "state": j["state"], "paused": paused, "detail": j["detail"][:160],
-            "external_id": j["external_id"]}
+    rec = led.receipt(j["id"]) if j["state"] in TERMINAL else None
+    out = {"id": j["id"], "state": j["state"], "pill": fmt.status_pill(j["state"]), "paused": paused,
+           "detail": j["detail"][:160], "external_id": j["external_id"]}
+    if rec:
+        if rec.get("duration_s") is not None:
+            out["duration_s"] = rec["duration_s"]
+        usage = fmt.format_usage(rec)
+        if usage:
+            out["usage"] = usage
+    return out
 
 
 def _counts(jobs):
@@ -368,7 +532,8 @@ def cmd_supervise(args, cfg):
     if args.interval:
         cfg["supervisor"]["interval"] = args.interval
     try:
-        sup = Supervisor(_ledger(cfg), cfg, cloud=CodexCloud(codex=cfg["cloud"]["codex"], cwd=_codex_cwd(cfg)))
+        sup = Supervisor(_ledger(cfg), cfg, cloud=CodexCloud(codex=cfg["cloud"]["codex"], cwd=_codex_cwd(cfg)),
+                         no_hooks=bool(getattr(args, "no_hooks", False)))
         n = sup.run(once=args.once, ticks=args.ticks)
         print(f"supervisor ran {n} tick(s)")
         return 0
@@ -634,7 +799,7 @@ def cmd_config(args, cfg):
     return 0
 
 
-COMMANDS = {"job": cmd_job, "goal": cmd_goal, "status": cmd_status, "inbox": cmd_inbox, "stop": cmd_stop, "resume": cmd_resume,
+COMMANDS = {"job": cmd_job, "logs": cmd_logs, "goal": cmd_goal, "status": cmd_status, "inbox": cmd_inbox, "stop": cmd_stop, "resume": cmd_resume,
             "supervise": cmd_supervise, "cloud": cmd_cloud, "land": cmd_land, "env": cmd_env, "doctor": cmd_doctor,
             "lease": cmd_lease, "service": cmd_service, "caps": cmd_caps, "config": cmd_config, "serve": cmd_serve,
-            "seats": cmd_seats, "chat": cmd_chat, "improve": cmd_improve}
+            "seats": cmd_seats, "chat": cmd_chat, "improve": cmd_improve, "mcp": cmd_mcp}

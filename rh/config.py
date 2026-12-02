@@ -11,12 +11,17 @@ DEFAULTS = {
     "cloud": {"env_id": "", "branch": "main", "codex": "codex", "route": "cli", "launches_per_tick": 1,
               "probe_timeout": 60, "changes_ttl_min": 120, "min_gap_s": 60, "max_per_hour": 20},
     "devin": {"org_id": ""},
+    "composer": {"hidden_models": []},
     "lease": {"lock": "", "max_load": 10.0, "max_wait": 600},
     "notify": {"command": []},
     "supervisor": {"interval": 60},
     # /swarm in the composer: one run per model (Devin's SWE-2 models are free), then a judge keeps the best work
     "swarm": {"models": ["swe-2-max", "swe-2-flash-high"], "judge": "swe-2-max", "check": ""},
+    # rh mcp --tunnel: OpenAI Secure MCP Tunnel id (Platform > Tunnels) and the tunnel-client binary to run
+    "mcp": {"tunnel_id": "", "tunnel_client": "tunnel-client"},
     "repo": {"path": str(REPO)},
+    # the app's look: "plain" (system fonts, native controls) until "styled" brings back rh.css and its field
+    "appearance": {"theme": "plain"},
 }
 
 

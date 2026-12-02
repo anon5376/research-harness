@@ -95,8 +95,29 @@ def expand(goal: dict) -> list[dict]:
 
 
 def rollup(goal_id: str, jobs: list[dict]) -> dict:
-    """Summarize only rows whose stored contract belongs to this goal."""
-    states = {job["id"]: job["state"] for job in jobs if job["spec"].get("goal") == goal_id}
-    return {"goal": goal_id, "jobs": states,
-            "done": bool(states) and all(state == "done" for state in states.values()),
-            "ended_badly": [job_id for job_id, state in states.items() if state in TERMINAL and state != "done"]}
+    """Summarize only rows whose stored contract belongs to this goal; a re-run row replaces the run it
+    names as prior, so only the latest revision of each job counts."""
+    rows = [job for job in jobs if job["spec"].get("goal") == goal_id]
+    superseded = {job["spec"].get("prior") for job in rows}
+    latest = [job for job in rows if job["id"] not in superseded]
+    states = {job["id"]: job["state"] for job in latest}
+    totals = {"duration_s": 0.0, "turns": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+    has_totals = False
+    for job in latest:
+        rec = job.get("receipt") if isinstance(job.get("receipt"), dict) else None
+        if not rec:
+            continue
+        for key in ("turns", "input_tokens", "output_tokens"):
+            if isinstance(rec.get(key), int) and not isinstance(rec.get(key), bool):
+                totals[key] += rec[key]
+                has_totals = True
+        for key in ("duration_s", "cost_usd"):
+            if isinstance(rec.get(key), (int, float)) and not isinstance(rec.get(key), bool):
+                totals[key] = round(totals[key] + float(rec[key]), 6)
+                has_totals = True
+    out = {"goal": goal_id, "jobs": states,
+           "done": bool(states) and all(state == "done" for state in states.values()),
+           "ended_badly": [job_id for job_id, state in states.items() if state in TERMINAL and state != "done"]}
+    if has_totals:
+        out["totals"] = totals
+    return out

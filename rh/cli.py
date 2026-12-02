@@ -31,20 +31,20 @@ def main(argv=None):
     a = js.add_parser("add", help="add a job from a TOML contract")
     a.add_argument("file", type=Path)
     a.add_argument("--sha", help="cloud jobs: commit to pin (default: HEAD of the repo)")
-    s = js.add_parser("show", help="one job with its events and receipt")
+    s = js.add_parser("show", help="one job with its receipt and first 200 events")
     s.add_argument("id")
-    c = js.add_parser("cancel", help="cancel a job that has not started, or a stalled one")
+    c = js.add_parser("cancel", help="record cancellation for an unstarted or stalled job without stopping its task")
     c.add_argument("id")
     c.add_argument("--reason", required=True)
-    k = js.add_parser("kill", help="terminate a running local job and record a cancelled receipt")
+    k = js.add_parser("kill", help="request local process termination and record cancellation without guaranteed exit")
     k.add_argument("id")
     k.add_argument("--reason", required=True)
-    for rel_cmd, rel_help in (("fork", "branch an independent continuation from an existing job"),
-                              ("resume", "continue a stopped, blocked or finished job with preserved context")):
+    for rel_cmd, rel_help in (("fork", "copy a job into a new revision and keep any existing agent --prior"),
+                              ("resume", "copy an unstarted or finished job into a new revision")):
         f = js.add_parser(rel_cmd, help=rel_help)
         f.add_argument("id")
         f.add_argument("--id", dest="new_id", help="new job id (default: derived from parent id)")
-        f.add_argument("--changed", default="", help="what changed or the follow-up instruction")
+        f.add_argument("--changed", default="", help="store a revision note while keeping the original brief")
 
     lg = sub.add_parser("logs", help="print or stream a job's output and lifecycle events")
     lg.add_argument("id")
@@ -52,7 +52,7 @@ def main(argv=None):
     lg.add_argument("-f", "--follow", action="store_true", help="keep streaming until the job ends")
     lg.add_argument("--json", action="store_true", help="emit NDJSON stream-json event/log/result records")
 
-    p = sub.add_parser("status", help="one view over every job, stop, route and the inbox")
+    p = sub.add_parser("status", help="current and recent jobs, stops, unavailable routes and open inbox items")
     p.add_argument("--json", action="store_true")
     p.add_argument("--html", type=Path, help="also write a static dashboard page to this path")
 
@@ -114,7 +114,7 @@ def main(argv=None):
     cs = p.add_subparsers(dest="chat_cmd", required=True)
     c = cs.add_parser("prompt", help="print the brief to paste into ChatGPT")
     c.add_argument("id")
-    c = cs.add_parser("reply", help="save ChatGPT's reply as the job's result")
+    c = cs.add_parser("reply", help="save ChatGPT's reply and mark the waiting job done without a check")
     c.add_argument("id")
     c.add_argument("file", help="a UTF-8 reply file, or - for stdin")
 
@@ -124,14 +124,14 @@ def main(argv=None):
 
     sub.add_parser("research-mcp", help="MCP server over stdio for paper search and public page reading")
 
-    p = sub.add_parser("land", help="commit a done cloud job's diff on local branch cloud/<job> (never pushes)")
+    p = sub.add_parser("land", help="scan and commit a done cloud job's staged changes on local branch cloud/<job>")
     p.add_argument("id")
 
     p = sub.add_parser("env", help="cloud environment")
     es = p.add_subparsers(dest="env_cmd", required=True)
     es.add_parser("spec", help="print what the operator enters to create the environment")
 
-    sub.add_parser("doctor", help="health of every surface the harness depends on")
+    sub.add_parser("doctor", help="health report that can exit 0 with git origin, cloud env, Devin or notify unset")
 
     p = sub.add_parser("lease", help="heavy-step lease")
     ls = p.add_subparsers(dest="lease_cmd", required=True)
@@ -151,8 +151,8 @@ def main(argv=None):
     c.add_argument("id")
     cps.add_parser("show")
 
-    p = sub.add_parser("improve", help="send a coding agent to improve this repository; keep tested patches on "
-                                       "local branches improve/<job> (never pushes)")
+    p = sub.add_parser("improve", help="run a coding agent that can incur charges and keep passing patches on "
+                                       "local branches improve/<job>")
     p.add_argument("--rounds", type=int, default=1, help="rounds to run, one job each (1 to 5)")
     p.add_argument("--model", default=None, help="a Devin model from policy.toml (default: the Fusion model)")
     p.add_argument("--focus", default="", help="what to look at first, in a sentence")

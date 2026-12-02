@@ -1,4 +1,6 @@
 """rh/agent.py's Devin client against a stand-in `devin acp` that speaks the Agent Client Protocol over stdio."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -67,10 +69,10 @@ def fake_agent(directory, name, script):
     if os.name != "nt":
         return fake
     launcher = directory / f"{name}.cmd"
-    # cd first: _devin kills the .cmd, which orphans the interpreter; a cwd outside the test's temp dir
-    # keeps the orphan from blocking TemporaryDirectory cleanup on Windows.
-    launcher.write_text("@echo off\n@cd /d \"%TEMP%\"\n"
-                        f'@"{sys.executable}" "%~dp0{name}" %*\n@exit /b %errorlevel%\n', encoding="utf-8")
+    # Only the ACP server outlives its .cmd. A coding agent must edit the clone it was started in.
+    cd = '@cd /d "%TEMP%"\n' if name == "devin" else ""
+    launcher.write_text(f'@echo off\n{cd}@"{sys.executable}" "%~dp0{name}" %*\n@exit /b %errorlevel%\n',
+                        encoding="utf-8")
     return launcher
 
 
@@ -85,7 +87,10 @@ class DevinAcpTest(unittest.TestCase):
             work = tmp / "work"
             work.mkdir()
             answer = tmp / "answer.md"
-            code = agent._devin(str(fake), work, "fix the typo", ["--model", "swe-2-high"], answer)
+            # CI redirects the worker's log to a file. Windows may default that stream to cp1252.
+            with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as log, contextlib.redirect_stdout(log):
+                code = agent._devin(str(fake), work, "fix the typo", ["--model", "swe-2-high"], answer)
+                self.assertIn("→ Read README", log.buffer.getvalue().decode("utf-8"))
             self.assertEqual(code, 0)
             self.assertEqual(answer.read_text(encoding="utf-8"), "Fixed the typo.\n")
             self.assertEqual(json.loads((tmp / "choices.json").read_text()), ["model=swe-2-high", "no", "yes", "no"])

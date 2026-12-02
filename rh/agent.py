@@ -39,6 +39,9 @@ def _within(path, root):
 
 def _devin(binary, work, brief, extra, answer, permission_mode="workspace-edits"):
     """Run one prompt through `devin acp` (JSON-RPC over stdio) and write its last message to answer.md."""
+    # The detached worker's out.log is read as UTF-8 even when Windows defaults redirected stdout to cp1252.
+    if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     model = extra[extra.index("--model") + 1] if "--model" in extra else None
     proc = subprocess.Popen([binary, "acp", *(["--model", model] if model else [])], cwd=work, text=True,
                             encoding="utf-8", bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

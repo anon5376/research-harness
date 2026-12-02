@@ -30,13 +30,37 @@ def taskkill(pid, tree=False):
                    creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+class ChildStdioTest(unittest.TestCase):
+    def test_detached_runner_passes_its_log_handles_to_the_job(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(local_shell.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            cwd = Path.cwd()
+            try:
+                local_shell._exec(["--dir", tmp, "--cwd", tmp, "--", "job"])
+            finally:
+                os.chdir(cwd)
+        given = run.call_args.kwargs
+        self.assertEqual((given.get("stdin"), given.get("stdout"), given.get("stderr")),
+                         (subprocess.DEVNULL, 1, 2))
+
+
 @unittest.skipUnless(os.name == "nt", "native Windows behavior")
 class LocalShellTest(unittest.TestCase):
+    def test_leased_step_keeps_its_detached_runners_redirected_output(self):
+        child = [sys.executable, "-c", "import sys; print('output'); print('error', file=sys.stderr)"]
+        runner = ("import sys; sys.path.insert(0, sys.argv[1]); from rh import lease; "
+                  "raise SystemExit(lease._spawn(sys.argv[2:], (), None))")
+        result = subprocess.run([sys.executable, "-I", "-c", runner, str(ROOT), *child],
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                creationflags=subprocess.DETACHED_PROCESS, timeout=15, check=True)
+        self.assertEqual((result.stdout.strip(), result.stderr.strip()), (b"output", b"error"))
+
     def test_detached_runner_writes_output_and_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir, cwd = Path(tmp) / "job", Path(tmp) / "work"
             command = [sys.executable, "-c",
-                       "import time; from pathlib import Path; time.sleep(.2); "
+                       "import sys, time; from pathlib import Path; time.sleep(.2); "
+                       "print('job stdout'); print('job stderr', file=sys.stderr); "
                        "Path('result.txt').write_text('finished'); raise SystemExit(23)"]
             pid = local_shell.start(run_dir, cwd, command)
             try:
@@ -44,6 +68,7 @@ class LocalShellTest(unittest.TestCase):
                 self.assertTrue(wait_for(lambda: (run_dir / "exit").is_file(), 10))
                 self.assertEqual(local_shell.poll(run_dir, pid), {"state": "exited", "exit": 23})
                 self.assertEqual((cwd / "result.txt").read_text(), "finished")
+                self.assertCountEqual(local_shell.read_log(run_dir), ["job stdout", "job stderr"])
             finally:
                 if local_shell._alive(pid):
                     taskkill(pid, tree=True)

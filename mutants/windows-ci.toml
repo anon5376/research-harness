@@ -17,6 +17,6 @@ tests = ["tests.test_encoding"]
 [[mutant]]
 name = "git output decoded in the platform encoding"
 file = "rh/gitx.py"
-find = 'encoding="utf-8", timeout=120)'
-replace = 'timeout=120)'
-tests = ["tests.test_encoding"]
+find = 'r.stdout = r.stdout.decode("utf-8")'
+replace = 'r.stdout = r.stdout.decode("cp1252")'
+tests = ["tests.test_collect.CollectTest.test_git_returns_utf8_diff_content_with_committed_crlf"]
